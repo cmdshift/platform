@@ -2,15 +2,21 @@
 # Render every HelmRelease's values through `helm template` — the values-path
 # verification step (catches bad values keys/paths before flux ships them to
 # the cluster).
-#   helm_verify                    # full tree: every group overlay (~25s)
+#   helm_verify                    # full tree: every group overlay (~25s; bound a wait at ~60s)
 #   helm_verify '' <release>       # full tree, just that release
 #   helm_verify <path> [release]   # one dir or file; a group overlay is
 #                                  # manifests/clusters/local/<group>
-# Full tree: each child dir of $HELM_VERIFY_ROOT (default
-# manifests/clusters/local) holding a kustomization.yaml is built and
-# verified on its own, exactly like an explicit run on that dir — the root
-# itself is never built (an explicit path that IS the root runs the full
-# tree too). Helm homes and chart sources are set up once per run.
+# A bare run is the pre-reconcile gate. Full tree: each child dir of
+# $HELM_VERIFY_ROOT (default manifests/clusters/local; point it at a fixture
+# root to test) holding a kustomization.yaml is built and verified on its
+# own, exactly like an explicit run on that dir. The root itself is never
+# built: it holds only flux Kustomization CRs (an explicit path that IS the
+# root runs the full tree too). Helm homes and chart sources are set up once
+# per run.
+# Granularity is the per-group overlay: each build inherits layer
+# precedence, name refs, and hash suffixes, so no tie-break heuristics. A
+# base dir (manifests/bases/<group>) FAILs on unresolved valuesFrom: the
+# values live in the overlay.
 # Values sources, merged in flux order (inline first, valuesFrom refs after —
 # later files override earlier ones):
 #   - spec.values (inline in the HelmRelease)
@@ -22,7 +28,9 @@
 #       fall back to same-dir configMapGenerator entries (the referenced
 #       file is a plain values doc, e.g. `values.yaml=trivy-values.yaml`) or a
 #       literal kind: ConfigMap manifest with a matching name.
-#       A ref with no matching ConfigMap is a FAIL, not a skip.
+#       A ref with no matching ConfigMap is a FAIL, not a skip. A built
+#       ConfigMap carrying a hash suffix while the release refs the plain
+#       name is a legitimate FAIL (flux would ship the same mismatch).
 # Chart sources resolve from the live cluster's source CRs
 # (`kubectl get helmrepo,gitrepo -n flux-system`): HelmRepository →
 # `helm repo add` + template from the repo index; OCI HelmRepository
@@ -30,20 +38,35 @@
 # version — a typo'd pin fails loudly instead of falling back); GitRepository
 # (tag or commit ref) → shallow clone + template from the chart subpath. All
 # helm state lives in a temp dir — the user's helm home/cache is untouched.
+# Pins are checked against the repo index before rendering, v-prefix
+# normalized on both sides (indexes publish v1.2.3, HelmReleases pin 1.2.3);
+# without the check `helm template --version` silently renders the closest
+# version and still passes. The probe searches with --devel, because plain
+# `helm search repo` hides prerelease pins (cilium 1.21.0-pre.x). Repos are
+# fetched only on a miss: one scoped `helm repo update` per repo per run. A
+# failed repo add/update is a FAIL.
 #
 # Prints PASS/FAIL per release (full tree: a `== <group dir>: N releases`
 # line per group, then a TOTAL line); the last line is the verdict. Exit 1
 # if any release fails, a source CR is missing, a pinned version isn't in
-# the repo index (helm's fallback would silently render the closest version
-# instead — diagnose hint printed), a kustomize build fails (full tree: that
-# group FAILs, the rest still run), a named release matches nothing, or a
-# full-tree run renders 0 releases. An explicit path with no HelmRelease is
-# an `OK: 0 releases` notice, exit 0. Exit 2 = usage error.
+# the repo index (diagnose hint printed), a kustomize build fails (full
+# tree: that group FAILs, the rest still run, so one broken overlay can't
+# hide the others' verdicts), a named release matches nothing (either mode),
+# or a full-tree run renders 0 releases. An explicit path with no
+# HelmRelease (most -config groups) is an `OK: 0 releases` notice, exit 0.
+# Exit 2 = usage error.
 #
-# Gotcha: helm template rejects unknown values keys only for charts that
-# ship a values.schema.json (kube-prometheus-stack does; most don't) — for
-# schema-less charts this catches nil-pointer template errors, not key
-# typos. Cross-check surprise changes against the upstream values.yaml.
+# Gotchas:
+#   - helm template rejects unknown values keys only for charts that ship a
+#     values.schema.json (kube-prometheus-stack does; most don't). For
+#     schema-less charts this catches nil-pointer template errors, not key
+#     typos: cross-check surprise changes against the upstream values.yaml
+#     (trivy-operator takes top-level `resources`, not `operator.resources`,
+#     and `scanJobsConcurrentLimit`/`scanJobTTL` under `operator.`, not
+#     `trivyOperator.`).
+#   - A stale/partial local index can surface as the chart-tgz fetch failing
+#     with `618 jwt:jwt-not-provided` for a version that IS in the index:
+#     re-run once before suspecting the manifest.
 
 set -uo pipefail
 

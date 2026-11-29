@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Poll a velero backup/restore until it reaches Completed, echoing progress
 # (polling discipline: the velero-ops skill). Reads the phase via kubectl on the
-# fully-qualified CRD (backups.velero.io / restores.velero.io).
+# fully-qualified CRD (backups.velero.io / restores.velero.io) in the velero
+# install namespace, `backups`.
 #   velero_wait backup|restore <name> [max_polls]   # 5s per poll; default 36 (~3m)
 #   VELERO_NAMESPACE=<ns> overrides the install namespace (default: backups)
 # Exit 0 = Completed. Exit 1 = Failed/PartiallyFailed/FailedValidation/Deleting

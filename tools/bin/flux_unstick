@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Kill a stuck flux kustomization reconcile. The controller serializes
 # reconciles per object and an in-flight health-check wait (up to
-# spec.timeout, was 10m locally) cannot be preempted by annotate-requestedAt
-# — a manifest fix queued behind it sits unreachable for the whole window.
-# Suspend cancels the in-flight reconcile context (the documented abort
-# path); resume immediately re-attempts against the CURRENT artifact.
+# spec.timeout: 2m-5m per group in manifests/clusters/local) cannot be
+# preempted by annotate-requestedAt — a manifest fix queued behind it sits
+# unreachable for the whole window. Suspend cancels the in-flight reconcile
+# context (the documented abort path); resume immediately re-attempts
+# against the CURRENT artifact.
 #
 #   flux_unstick <name>           # suspend → resume → reconcile, one pass
 #   flux_unstick <name> -l        # loop: up to 3 unstick passes, 5s apart
 #
+# Mutates the kustomization (suspend/resume/annotate): an interactive
+# unstick, never scripted into a pipeline and never a config change.
 # Exit 0 = kustomization picked up the latest artifact (attempted == bucket
 # revision) or is progressing with it. 1 = still stuck after the passes.
 # 2 = usage error.

@@ -6,6 +6,7 @@
 #
 #   flux_triage               # all kustomizations + all-namespaces helmreleases
 #   flux_triage <name>...     # restrict kustomizations to these names
+#                             # (helmreleases always print)
 #
 # Verdicts:
 #   OK          applied revision, Ready
@@ -15,7 +16,11 @@
 #   FAILED      reconcile error — diagnose (message printed)
 #   INTERVENE   cached terminal state (RetriesExceeded/Stalled/
 #               MissingRollbackTarget) — the object replays its error without
-#               re-attempting; annotate requestedAt / remediate
+#               re-attempting; annotate requestedAt, or suspend/uninstall/
+#               resume (the helmrelease-stuck ladder)
+# Revision lag: a lagging ATTEMPTED revision = not picking up the bucket
+# artifact; attempted advancing with a stalled APPLIED revision = the
+# apply/dry-run is failing.
 #
 # Exit 0 = all OK. 1 = any FAILED/INTERVENE/HEALTHFAIL. 2 = only
 # WAITING/PROGRESSING remain. 3 = usage error.

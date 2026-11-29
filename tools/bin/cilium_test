@@ -2,12 +2,25 @@
 # Run `cilium connectivity test` on the local cluster, applying the
 # temporary test scaffolding first and removing it on exit.
 #   cilium_test [args...]   # passed through to `cilium connectivity test`
-#   cilium_test -h|--help   # this header (first argument only)
+#   cilium_test -h|--help   # this header (first argument only; a later
+#                           # --help reaches the CLI, as does
+#                           # `cilium connectivity test --help`)
+# Defaults added unless the args override them:
+#   --flow-validation=disabled  monitor aggregation hides DNS flows, so
+#                               `not found` spam is the matcher, not the
+#                               datapath (KPR=true)
+#   --test=<connectivity-only>  policy suites can only fail against the
+#                               allow-all scaffold
 # Three admission/policy layers block the CLI's test pods; all are handled
 # IMPERATIVELY here (applied for the run, deleted after) — deliberately NOT
 # committed as manifests, so the cluster's policy posture stays minimal.
 # Snippet source of truth + manual procedure: runbooks/local/cilium-connectivity-test.md
-#   1. kyverno ValidatingPolicies — temp PolicyException (policies ns)
+#   1. kyverno ValidatingPolicies — temp PolicyException in the `policies`
+#      namespace (policies.kyverno.io CEL exceptions; an exception in
+#      another namespace fails on namespace mismatch before any test runs).
+#      Its policyRefs must track the live VPolicies the test pods violate
+#      (e.g. disallow-host-ports: the echo deployments set hostPort and die
+#      at admission without it)
 #   2. PodSecurity — apiserver defaults unlabeled namespaces to enforce=baseline
 #      (Talos admission-control-config.yaml, kube-system exempt); test pods add
 #      NET_RAW → label every cilium-test* ns privileged

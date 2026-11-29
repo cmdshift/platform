@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Parse-check every YAML manifest with yq (the pre-reconcile lint step).
 #   yaml_lint [path]   # default manifests/clusters/local
-# Prints per-file errors and exits 1 if any file fails; exit 0 = all parse
-# (the lint step only catches syntax, not semantics — values verification
-# still needs helm template). Exit 2 = usage error.
+# Syntax only: values keys/paths are helm_verify's job, registration is
+# kustomization_audit's. Prints per-file errors.
+# Exit 0 = all parse, 1 = any file fails, 2 = usage error (a nonexistent
+# path is a usage error, never an empty green run).
 
 usage() {
   echo "usage: yaml_lint [path]" >&2

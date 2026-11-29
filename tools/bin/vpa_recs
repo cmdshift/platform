@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # VPA recommendations vs current requests — the EVIDENCE side of sizing.
-# Companion to memory_audit/cpu_audit (the usage side): Off-mode VPAs
-# (hand-maintained per workload, see manifests/bases/autoscaling/README.md)
-# feed the VPA recommender,
-# which fills status.recommendation from metrics-server history. A
-# recommendation is a
-# candidate request (P99-shaped), not a drop-in — cross-check against the
-# usage audits and the sizing convention (resource-sizing skill) before
-# editing manifests. Positive delta = recommendation ABOVE current request
+# Companion to memory_audit/cpu_audit/request_audit (the usage side):
+# Off-mode VPAs (hand-maintained per workload, see
+# manifests/bases/autoscaling/README.md) feed the VPA recommender, which
+# fills status.recommendation from metrics-server history. A recommendation
+# is a candidate request (P99-shaped), not a drop-in — cross-check against
+# the usage audits and the sizing convention (resource-sizing skill) before
+# editing manifests. Judge trends: the first ~3h of a fresh cluster is a
+# ramp. Positive delta = recommendation ABOVE current request
 # (under-provisioned), negative = below (over-provisioned).
 #   vpa_recs [namespace]   # optional single-namespace filter
 # Exit 0 = audited, 2 = usage or kubectl error.

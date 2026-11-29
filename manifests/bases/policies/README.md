@@ -1,35 +1,43 @@
 # policies
 
-Kyverno (admission policy engine) + `policies-config/` (the PolicyException registry). Kyverno runs in the `policies` namespace per the namespace convention and reads PolicyExceptions from there (`features.policyExceptions.namespace: policies`).
+Kyverno, the admission policy engine, plus [policies-config](../policies-config/README.md) (the ValidatingPolicies, the GeneratingPolicy, the PolicyException registry, PDBs). This file holds the admission baseline and the kyverno release; the new-workload checklist is the [adding-a-workload runbook](../../../runbooks/local/adding-a-workload.md) and the `add-workload` skill.
 
-## Deliberately local-only settings
+## policies
 
-- **`hostNetwork: true` on all 4 controllers** (`# remove in the cloud`) — docker host ports; also the cause of the rollout-deadlock landmine below.
-- **PSS `privileged` labels on the `policies` namespace** (`# remove in the cloud`).
-- **`backgroundScanInterval: 1h`** — 5m caused a reports-controller CPU ramp (cmdshift/platform#17).
+### Traps
 
-## Admission policy
+- **Admission never sees kube-system, kube-public, kube-node-lease, flux-system, or policies**: every CEL policy's fine-grained webhook (`vpol.validate.kyverno.svc-fail-finegrained-<name>`, `gpol.…`) inherits `config.webhooks.namespaceSelector`. There, ValidatingPolicies are report-only (background scans still write PolicyReports) and GeneratingPolicies generate nothing, silently: no error, no event. kube-system workloads need explicit manifests.
+- **Exceptions match name prefixes (`startsWith`), never exact names (`==`)**: background scans evaluate autogen pod-level rules against hash-suffixed pod names, so an exact-name exception matches the Deployment but never its pods, and every rollout re-creates a failing report.
+- **PolicyReports for unmatched resources are never retracted**: a fixed or deleted subject keeps its stale failing report. `policy_report` lists them; `policy_report --clean` deletes them.
+- **Helm hook jobs are admission-checked too**: render and size them when adopting a chart (known-proofed list in the `add-workload` skill). The `kyverno-scale-to-zero` uninstall hook can wedge a HelmRelease deletion (finalizer steps in the `helmrelease-stuck` skill).
+- **`deny-shell-entrypoint` and the tetragon exec deny-lists move in lockstep**: the binary lists are verbatim copies. A binary in one layer only is a silent gap (runtime kills, admission passes) or a wedge (admission denies pods the runtime layer accepts). Admission matches the command as written and tetragon the resolved file, which is why the shared list carries `/bin/busybox` (the resolved target of every alpine applet; [security README](../security/README.md) `## tetragon exec-deny-list`). The backstop exists because container-init execs escape tetragon's pod-scoped enforcement.
+- **Kubelet PSS admission is invisible to kyverno and `policy_report`**: a pod denied by namespace PSS labels fails at creation (`Error creating: … violates PodSecurity` in FailedCreate events), never as a policy failure. PSS labels ride the Namespace object, so two appliers of one Namespace can SSA-clobber each other's label set (mechanism: the namespace-migration runbook).
 
-All 13 ValidatingPolicies run in **Deny** mode (cmdshift/platform#84 added the first GeneratingPolicy — see the [policies-config README](../policies-config/README.md)); the requirements below are the canonical admission baseline, and the workload checklist lives in [runbooks/local/adding-a-workload.md](../../../runbooks/local/adding-a-workload.md). Policies autogen to controllers but **not ReplicaSets** (avoids old-RS noise); old PolicyReports for unmatched resources are never retracted — delete stale report objects directly if needed (hit live when `require-graceful-termination` landed: the pre-existing hubble-relay pod report kept failing until deleted, cmdshift/platform#89; again during the cmdshift/platform#66 sizing pass: a kube-system report with empty subjects for a pod already gone).
+### Facts
 
-**Admission requirements (Deny mode — non-compliant pods/jobs are rejected)**: all containers + initContainers need cpu/memory **requests and limits**; pinned image tags (no `:latest`), `runAsNonRoot`, seccompProfile `RuntimeDefault`, capabilities dropped `ALL`, `terminationGracePeriodSeconds >= 5` (unset = 30s default = compliant; 1s system agents excepted; preStop hooks are a convention, not policy — adding-a-workload runbook §2b). **Helm hook jobs are admission-checked too** — render and size them when adopting a chart (known-proofed list in the `add-workload` skill).
+- **13 ValidatingPolicies, all Deny mode**, plus one GeneratingPolicy; objects and per-policy notes in [policies-config](../policies-config/README.md).
+- **Admission requirements** (non-compliant pods and jobs are rejected): every container and initContainer has cpu/memory requests and limits; pinned image tags (no `:latest`); `runAsNonRoot`; seccompProfile `RuntimeDefault`; capabilities drop `ALL`; no host namespaces, hostPath, host ports, privileged, privilege escalation, or proc mount; `terminationGracePeriodSeconds >= 5` (unset = 30s passes; the 1s system agents are excepted); no shell or interpreter as an explicit command in the operator namespaces.
+- **preStop hooks are a convention, not policy**: kyverno can't validate hook effectiveness (`add-workload` skill, §2).
+- **Autogen covers controllers but not ReplicaSets** (no old-RS noise).
 
-**Exception matching must use name prefixes (`startsWith`), not exact names (`==`)** — background scans evaluate autogen pod-level rules against hash-suffixed pod names, so an exact-name exception matches the Deployment/RS but never its pods; the background scan then re-creates a failing report on every rollout (the hubble-relay case, fixed in cmdshift/platform#100 — audit confirmed the rest of the registry was already prefix-scoped or namespace-scoped).
+## kyverno
 
-`require-graceful-termination` floors `terminationGracePeriodSeconds` at 5 (unset = 30s default = compliant); the 1s-terminating system agents are excepted below. preStop hooks are deliberately a convention (effectiveness can't be validated — see the adding-a-workload runbook §2b), not a policy.
+### Traps
 
-`deny-shell-entrypoint` is the admission-time backstop for the tetragon exec deny-list (container-init execs escape tetragon's pod-scoped enforcement — security/README.md): its binary list is **verbatim the tetragon deny-list's and the two layers must move in lockstep** — a binary added to one enforcement layer and not the other is either a silent gap (tetragon killed it, admission passed) or a wedge (admission denies pods the runtime layer was fine with). The two layers see different strings — admission matches the command as written, tetragon the resolved file — which is why the shared list carries `/bin/busybox` (the resolved target of every alpine applet; security/README.md → exec deny-list landmines).
+- **Controllers run on the pod network**: the `# hostNetwork: true # remove in the cloud` lines in `clusters/local/policies/kyverno-values.yaml` are commented out, and live pods carry 10.244.x IPs. Webhook reachability comes from the `policies` CNP (`kube-apiserver`/`host`/`remote-node` → 9443, 443), not host networking.
+- **Values nesting is silent**: `admissionController.container.resources` is nested (unlike background/cleanup/reports); `config.webhooks` is a map (a list is dropped by the helm merge); JSON logging is `features.logging.format: json` (top-level `logging:`, `config.logging:`, and `global.logging:` render `text`).
+- **The values file nests `logging`, `admissionReports`, `deferredLoading`, `backgroundScan`, and `reporting` under `global:`**, where the chart ignores them: live args show `--loggingFormat=text`, `--backgroundScanWorkers=2`, `--admissionReports=true`, full `--enableReporting`. Moving them under `features:` also applies `reporting.validate: false` and `admissionReports.enabled: false`, which would stop the validate PolicyReports that `policy_report` and the background-scan tripwire read.
+- **The default registry fails through the pull-through cache**: reg.kyverno.io is a vanity proxy of ghcr (token realm `ghcr.io/token`) and angos serves a 404 (`angos_pull_through_total` miss), so `global.image.registry: ghcr.io` (same content).
 
-## PolicyException registry (`policies-config/`)
+### Facts
 
-Scoped by namespace + name prefix; each needs a keep/drop decision for the cloud — don't blanket-copy the directory. Covers: hostNetwork kyverno, privileged velero node-agents + data-mover pods, cilium + hubble-relay (incl. their 1s termination grace), node-exporter, alloy host-logs, local-path helper pod (incl. `deny-shell-entrypoint` — the provisioner's hardcoded `/bin/sh /script/setup`, cmdshift/platform#60), trivy scan jobs (scanning namespace, label-scoped), tetragon agent (security namespace), kube-system system components. (The thanos-ruler config-reloader entry was removed with the LGTM migration, cmdshift/platform#128.)
+- **Release**: `kyverno.helm-release.yaml` (`timeout: 10m`), namespace `policies` per the namespace convention. PolicyExceptions are read from there (`features.policyExceptions.namespace: policies`); `config.resourceFiltersInclude: ["[*/*,policies,*]"]` keeps kyverno's own namespace in its engine's scope.
+- **Webhook exclusion** (`config.webhooks.namespaceSelector`): NotIn kube-system, kube-public, kube-node-lease, flux-system, policies.
+- **Namespace PSS `privileged`** comes from the local overlay patch `clusters/local/namespaces/policies-pss-labels.patch.yaml`; the base namespace is label-free ([namespaces README](../namespaces/README.md)).
+- **Background scan interval 1h** (live, the chart default): 5m ramped the reports-controller to 5+ cores.
 
-## Kyverno landmines (all cost debugging rounds)
+### Sizing
 
-- **Rollout deadlock on hostNetwork ports**: new-generation pods stay Pending while every node hosts an old-generation hostNetwork pod. `kyverno_unblock` deletes the stale-generation **ReplicaSets** — pod deletion is whack-a-mole (the stale RS respawns and the deployment controller re-scales it). If the old release still lives in a former namespace, delete its **deployments** instead (cross-ns edition, hit live in the namespace refactor).
-- **`admissionController.container.resources` is nested** (unlike background/cleanup/reports).
-- **`config.webhooks` is a map** — a list is silently dropped by the helm merge.
-- **PolicyException CEL updates can lag in the admission engine** even after the generator logs them — bump the object (annotation via manifest) to force re-pick-up.
-- **`features.logging.format: json`** is the JSON-logging knob — it nests under `features:`; top-level `logging:` and `config.logging:` both render `text` silently.
-- **A CEL policy's fine-grained webhook inherits `config.webhooks.namespaceSelector`** — kyverno builds one webhook per CEL policy (`gpol.validate.kyverno.svc-ignore-finegrained-<name>` etc.) and it gets the values-configured namespace exclusion (kube-system/kube-public/kube-node-lease/flux-system/policies), so a GeneratingPolicy targeting kube-system **silently generates nothing** (no error, no event — cmdshift/platform#84). kube-system workloads need explicit manifests. Mechanics: [policies-config/README.md](../policies-config/README.md).
-- Helm hook jobs are admission-checked too; the `kyverno-scale-to-zero` uninstall hook can wedge an HR deletion (finalizer story in the `helmrelease-stuck` skill).
+- **admission-controller** 15m/208Mi · 500m/300Mi: steady 120Mi, peak × 1.2.
+- **reports-controller** 20m/160Mi · 2000m/240Mi: 7d peak 101m CPU during scan churn (the limit keeps burst room); memory sawtooth peaks ~178Mi in the hourly background scan, and 160Mi covers the scan-driven baseline.
+- **background-controller** 10m/105Mi · 500m/158Mi, **cleanup-controller** 10m/61Mi · 500m/92Mi (VPA-shaped, limit 1.5×). Namespace quota: [policies-config](../policies-config/README.md) `## quotas`.

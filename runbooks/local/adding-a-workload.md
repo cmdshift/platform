@@ -6,16 +6,14 @@ The checklist for deploying anything new to this cluster. All kyverno Validating
 
 All containers + initContainers need cpu/memory requests and limits. Size per the convention (AGENTS.md → Do list): lean requests, generous CPU limits for bursts, memory = evidence not vibes. If unsure of usage, size conservatively and revisit with the audits (`memory_audit` / `cpu_audit` / `request_audit` — procedure in [memory-sizing-audit.md](memory-sizing-audit.md)).
 
-## 2. Security context (kyverno-checked)
+## 2. Security context and shutdown
 
 - pinned image tag — **never** `:latest` or floating (`main`)
 - `runAsNonRoot: true` (pod or container level)
 - `seccompProfile: RuntimeDefault`
 - capabilities dropped `ALL`
 
-## 2b. Graceful shutdown (tgps kyverno-checked; preStop convention)
-
-`require-graceful-termination` (Deny mode) rejects pods whose `terminationGracePeriodSeconds` is set below 5 — unset passes (the kubelet's 30s default counts as compliant). Worked example of the rejection: `kubectl run x --overrides '{"spec":{"terminationGracePeriodSeconds":0,...}}'` → `Policy require-graceful-termination failed`.
+Graceful shutdown: `require-graceful-termination` (Deny mode) rejects pods whose `terminationGracePeriodSeconds` is set below 5 — unset passes (the kubelet's 30s default counts as compliant). Worked example of the rejection: `kubectl run x --overrides '{"spec":{"terminationGracePeriodSeconds":0,...}}'` → `Policy require-graceful-termination failed`.
 
 Conventions:
 
@@ -31,7 +29,7 @@ Render and size them — they're admission-checked too:
 helm template <chart> | yq 'select(.kind == "Job")'
 ```
 
-Known-proofed: cert-manager `startupapicheck.resources` (all-lowercase key!), velero `upgradeJobResources`. The no-knob case: a hook Job that renders zero resources with no values knob — fix with HelmRelease postRenderers SMP on its container (precedent: the since-removed emqx-operator's pre-upgrade `cleanup` Job, cmdshift/platform#64). Full admission-policy context: [manifests/bases/policies/README.md](../../manifests/bases/policies/README.md).
+Known-proofed: cert-manager `startupapicheck.resources` (all-lowercase key!), velero `upgradeJobResources`. The no-knob case: a hook Job that renders zero resources with no values knob — fix with HelmRelease postRenderers SMP on its container (a past operator's pre-upgrade `cleanup` Job needed this). Full admission-policy context: [manifests/bases/policies/README.md](../../manifests/bases/policies/README.md).
 
 ## 4. Network policy
 
@@ -40,7 +38,7 @@ The cluster runs default-deny egress (except kube-system); every workload needs 
 - `kube-apiserver` egress (almost everything)
 - intra-namespace for peer traffic
 - specific service: `toEndpoints` + `matchLabels: io.kubernetes.pod.namespace: <ns>` + port
-- external companions: `toFQDNs: matchName: ${VAR_FQDN}` + port — the hostname is a `${VAR}` token in the base, with the value in the networking-config Kustomization CR's `postBuild.substitute` (e.g. the backups CNP's `${S3_FQDN}:80` rule; convention: [manifests/README.md Conventions](../../manifests/README.md), cmdshift/platform#191)
+- external companions: `toFQDNs: matchName: ${VAR_FQDN}` + port — the hostname is a `${VAR}` token in the base, with the value in the networking-config Kustomization CR's `postBuild.substitute` (e.g. the backups CNP's `${S3_FQDN}:80` rule; convention: `## ${VAR} tokens` in [manifests/README.md](../../manifests/README.md))
 
 ## 5. Secrets (if needed)
 
@@ -48,33 +46,29 @@ Credentials come from the secrets server: add the payload to `cluster/local/secr
 
 ## 6. Wiring
 
-- **namespace**: plain manifest in `namespaces/` **and register it in `namespaces/kustomization.yaml`** — the list is explicit, so an unregistered `*.namespace.yaml` is silently not applied and everything depending on the namespace hangs on `namespaces "<name>" not found` (cost a debugging round with tetragon, 2026-09-07). Prune is deliberately false there
-- **helm release**: in the relevant `<thing>/` dir; **CRs/config** in the matching `<thing>-config/` dir (O2 dashboards/alerts sync via the `observability-config/openobserve-sync/` Job — cmdshift/platform#206)
+- **namespace**: plain manifest in `namespaces/` **and register it in `namespaces/kustomization.yaml`** — the list is explicit, so an unregistered `*.namespace.yaml` is silently not applied and everything depending on the namespace hangs on `namespaces "<name>" not found`. Prune is deliberately false there
+- **helm release**: in the relevant `<thing>/` dir; **CRs/config** in the matching `<thing>-config/` dir (O2 dashboards/alerts sync via the `observability-config/openobserve-sync/` Job)
 - **custom resources**: if operator-managed, add `healthCheckExprs` to the owning kustomization (copy from the CEL cheatsheet — see the Flux API traps in [manifests/bases/flux/README.md](../../manifests/bases/flux/README.md))
-- **scheduling on the ctrl node** (first the log agent's apiserver audit-log tail, cmdshift/platform#90; talos-backup the second, cmdshift/platform#94): pods newly scheduled on ctrl need, beyond the usual checks — a toleration for `node-role.kubernetes.io/control-plane:NoSchedule` (nothing runs there by default; talos-backup doesn't schedule ON ctrl — it reaches the ctrl apid from a work node via the Talos ServiceAccount secret, so no toleration); the pod's **namespace goes in `kubernetesTalosAPIAccess.allowedKubernetesNamespaces`** in `cluster/local/nodes/templates/ctrl.tftpl.yaml` **only if it consumes the Talos API directly** (Talos ServiceAccount-secret consumption, cmdshift/platform#94) — image pulls are NOT gated by that list since Talos 1.13 (pull verification moved to `ImageVerificationConfig` signature rules; the pre-1.13 `failed to verify image ... PermissionDenied` trap no longer applies, cmdshift/platform#234). Editing that template is a machine-config change = **full rebuild** (cmdshift/platform#140). Host-path reads of root-owned dirs need a capability beyond the dropped-ALL baseline — `DAC_READ_SEARCH` for the 0600-node-local audit logs — which means the workload's PolicyException gains `disallow-capabilities-strict` in its policyRefs
+- **scheduling on the ctrl node** (the log agent's apiserver audit-log tail, talos-backup the second): pods newly scheduled on ctrl need a toleration for `node-role.kubernetes.io/control-plane:NoSchedule` (nothing runs there by default; talos-backup reaches the ctrl apid from a work node — no toleration); the pod's **namespace goes in `kubernetesTalosAPIAccess.allowedKubernetesNamespaces`** in `cluster/local/nodes/templates/ctrl.tftpl.yaml` **only if it consumes the Talos API directly**. Image pulls are not gated by that list (pull verification lives in `ImageVerificationConfig` signature rules). Editing that template is a machine-config change = **full rebuild**. Host-path reads of root-owned dirs need a capability beyond the dropped-ALL baseline — `DAC_READ_SEARCH` for 0600 audit logs — so the workload's PolicyException gains `disallow-capabilities-strict`.
 
 ## 7. When admission rejects something you can't fix
 
-Controllers that generate non-compliant pods with no config knobs (e.g. an operator's config-reloader sidecar, cmdshift/platform#111) get a **PolicyException** in `policies-config/`: scoped by namespace + name prefix, with the rationale recorded in the group README (comment rules: the `writing-yaml` skill, Comments section). Don't reach for exceptions for workloads you control — fix the workload.
+Controllers that generate non-compliant pods with no config knobs (e.g. an operator's config-reloader sidecar) get a **PolicyException** in `policies-config/`: scoped by namespace + name prefix, with the rationale recorded in the group README (comment rules: the `writing-yaml` skill, Comments section). Don't reach for exceptions for workloads you control — fix the workload.
 
-### Quota vs exception: ResourceQuota ignores kyverno PolicyExceptions (cmdshift/platform#111)
+### Quota vs exception: ResourceQuota ignores kyverno PolicyExceptions
 
-A PolicyException exempts a pod from **kyverno** policies only — **ResourceQuota admission is not skipped**. An exception-exempt container with no resources still fails the namespace's `compute` quota (`FailedCreate: failed quota: compute: must specify limits.cpu for: <container>`), and since the pod predating the quota ran fine, the wedge surfaces only when something rolls the controller: the old pod is deleted, the create is denied, and the workload is down.
+A PolicyException exempts a pod from **kyverno** policies only — **ResourceQuota admission is not skipped**. An exception-exempt container with no resources still fails the namespace's `compute` quota (`FailedCreate: failed quota: compute: must specify limits.cpu for: <container>`); the wedge surfaces only when something rolls the controller: the old pod is deleted, the create is denied, the workload is down.
 
 Fix pattern: a `LimitRange/compute-defaults` in the namespace (Container `default`/`defaultRequest` sized from an audit of the exempt container) — LimitRange is the only defaults source for exception-exempt containers (example: `observability-config/logging.limit-range.yaml`, defaults sized from an exempt sidecar's audit). Also expect it for velero's data-mover hosting pods, which hardcode `TerminationGracePeriodSeconds: 0` in velero's source — that's why the velero PolicyException carries `require-graceful-termination` ([runbooks/local/velero-backups.md](velero-backups.md)).
 
-Two operational notes from the live hit:
+Operational notes:
 
 - **An STS's pod-create retry backoff after a quota-denied FailedCreate is long** — no recreate attempt within 15m. Once the LimitRange lands, force the path with a manifest-driven nudge (`flux reconcile kustomization <group>-config --with-source` re-applies the CR; the operator re-syncs the STS and the pod creates cleanly with defaulted resources).
 - Distinct symptom space: quota denials show `exceeded quota`/`failed quota` in controller events, kyverno denials show `Policy <name> failed` — same pod never created, different owner of the refusal.
 
-### Quota-ordering deadlock: the bump the workload needs can't land before the workload (cmdshift/platform#83)
+### Quota-ordering deadlock: the bump the workload needs can't land before the workload
 
-A quota bump for a NEW workload lives in `<group>-config/`, which `dependsOn: [<group>]` — flux applies the group's releases first, then the config. But if the new pods don't fit under the OLD quota, they sit StartError/FailedCreate (`exceeded quota`) while the config kustomization waits on a group that can't go Ready. The dependency order applies the fix after it's needed.
-
-Hit live on the (since-removed) beyla/tempo adoption: the observability quota bumps (limits.memory 8Gi→12Gi, pods 35→41, requests.cpu 750m→1 across `compute` + `logging-compute`) lived in `observability-config` and the observability pods couldn't schedule under the old values.
-
-Break the cycle out-of-band: `kubectl apply -f` the two declared quota manifests mid-rollout. This is not a live patch — the manifests are already the source of truth and flux adopts the identical spec on the next reconcile (no drift, no annotation games). Expect exactly one manual apply per adoption that needs its OWN quota headroom; bump-and-adopt in the same change, plan the apply as part of the rollout rather than a deviation.
+The quota bump for a new workload lives in `<group>-config/`, which `dependsOn: [<group>]` — if the new pods don't fit under the old quota they sit StartError/FailedCreate while the config kustomization waits on a group that can't go Ready. Break the cycle out-of-band: `kubectl apply -f` the two declared quota manifests mid-rollout (the manifests are already the source of truth; flux adopts the identical spec — no drift). Plan the apply as part of any bump-and-adopt change needing its own quota headroom.
 
 ## 8. Verify
 
@@ -85,7 +79,7 @@ cr_validate <file-or-dir>                       # server-side dry-run of new/cha
 flux_wait                                       # reconcile from the root + poll
 ```
 
-Then the final checks: helmreleases green (`helm_wait -c <ns> <name>` per release), `policy_report` → failures 0, no stale reports. If the workload exposes metrics: add a scrape job to the gateway collector's `prometheus` receiver (`manifests/clusters/local/observability/openobserve-collector-gateway-values.yaml` — `kubernetes_sd` + keep-rules on namespace/instance/name labels and port name; the `valkey-operator` job is the template; the ServiceMonitor CRD is not installed) — verification via `prometheus_query` (O2-backed, cmdshift/platform#186). If it should alert: add a detector JSON to `observability-config/openobserve-sync/alerts/` — the alerts CM hash re-triggers the sync Job into O2; delivery is O2 SMTP → `mailpit` (http://mail.cloud.test).
+Then the final checks: helmreleases green (`helm_wait -c <ns> <name>` per release), `policy_report` → failures 0, no stale reports. If the workload exposes metrics: add a scrape job to the gateway collector's `prometheus` receiver (`manifests/clusters/local/observability/openobserve-collector-gateway-values.yaml` — `kubernetes_sd` + keep-rules on namespace/instance/name labels and port name; the `valkey-operator` job is the template; the ServiceMonitor CRD is not installed) — verification via `prometheus_query` (O2-backed). If it should alert: add a detector JSON to `observability-config/openobserve-sync/alerts/` — the alerts CM hash re-triggers the sync Job into O2; delivery is O2 SMTP → `mailpit` (http://mail.cloud.test).
 
 ---
 

@@ -4,11 +4,13 @@
 #   policy_report            # summary + stale-report listing
 #   policy_report --clean    # delete the stale reports, then re-print
 # Prints fail/skip/pass counts (failures: expect 0; skips = PolicyExceptions),
-# per-namespace report counts, and reports scoped to resources that no longer
-# exist (kyverno never retracts unmatched reports — delete the
-# stale objects directly, see manifests/bases/policies/README.md). Counts pods AND controller kinds (and jobs, for
-# helm-hook reports) since background scans emit one report per subject.
-# Exit 0 = report printed, 2 = usage error.
+# per-namespace report counts, and reports scoped to deleted resources
+# (kyverno never retracts unmatched reports — delete the stale objects
+# directly, see manifests/bases/policies/README.md). Counts pods AND
+# controller kinds (and jobs, for helm-hook reports) since background scans
+# emit one report per subject.
+# Exit 0 = report printed (a green run exits 0, so `if`/`until` wrappers
+# work), 2 = usage error.
 
 usage() {
   echo "usage: policy_report [--clean]" >&2

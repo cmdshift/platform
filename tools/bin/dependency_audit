@@ -20,7 +20,31 @@
 #             security directly instead; security is exempt.
 #   dependency_audit [cluster-dir]   # default manifests/clusters/local
 # Run from the repo root (spec.path is repo-relative). Prints per-group OK /
-# FAIL lines; exit 0 = clean, 1 = any FAIL, 2 = usage or build error.
+# FAIL lines. Rules and rationale: manifests/README.md, Dependency rules.
+# Why: a missing edge reconciles clean on a live cluster (CRDs, namespaces,
+# StorageClasses already exist) and wedges only the next fresh rebuild. The
+# edge set is derived from the rendered output, never trusted.
+# Gotchas:
+#   - The PROVIDERS map is the one hand-kept part: API group, or group/Kind
+#     (checked first; cilium.io/TracingPolicy ships with security while the
+#     rest of cilium.io is bootstrap cilium) -> the Kustomization whose
+#     release ships the CRDs. @bootstrap = installed by terraform/Talos
+#     before flux runs. An unmapped group FAILs with the fix in the message,
+#     so a new chart's first CR forces the entry.
+#   - CRD providers and refs need only be reachable through dependsOn; the
+#     tetragon gate must be a direct edge, readable at each group and immune
+#     to someone trimming an intermediate edge.
+#   - Graph errors (dangling names, cycles) print first and skip the content
+#     checks. A dangling name is the root-trim landmine: the Kustomization
+#     object must exist, ready or not.
+#   - StorageClass and ClusterIssuer refs match as text anywhere in the
+#     build (`storageClass(Name): <name>`, `cert-manager.io/cluster-issuer:
+#     <name>`), helm values in ConfigMaps included, which catches a chart's
+#     PVC; the other refs are structured. Refs to objects no group renders
+#     are ignored, except namespaces.
+#   - A kustomize build failure is exit 2: it would wedge flux too
+#     (dryrun_check is the per-object diagnosis).
+# Exit 0 = clean, 1 = any FAIL, 2 = usage or build error.
 
 set -euo pipefail
 

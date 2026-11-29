@@ -1,25 +1,82 @@
 # datastores
 
-Datastore operators — **operators only, nothing instantiated yet**; the namespace carries a `ResourceQuota/compute` in `datastores-config/` (created for it alongside the cluster-wide quota rollout, cmdshift/platform#93), so the first operator-scheduled datastore must fit within it. `datastores-config` with `healthCheckExprs` gets extended when the first CR lands. All images run through the caching registry. Adoption decision tree and traps: [runbooks/local/adopting-a-chart.md](../../../runbooks/local/adopting-a-chart.md).
-## The operators
+Datastore operators: cloudnative-pg, valkey-operator, strimzi-kafka-operator, opensearch-operator. Operators only; no datastore CR is instantiated. The quota and VPAs live in [datastores-config](../datastores-config/README.md). Adoption decision tree and traps: the `adopt-chart` skill and [runbooks/local/adopting-a-chart.md](../../../runbooks/local/adopting-a-chart.md).
 
-| Operator | Channel | Notes |
-|---|---|---|
-| cloudnative-pg 0.29.0 (app 1.30.0) | Helm chart, `cloudnative-pg` HelmRepository | Rendered 1.27MB with CRDs > the 1MB release-secret cap → `crds.create: false`; the 11 CRDs install via the **`cnpg-crds` child kustomization** (crds group) built from upstream `config/crd` at the tag pinned in `cloudnative-pg-crds.git-repository.yaml` — no vendored file, no regen burden; bump that tag in lockstep with the chart's appVersion (values pin the image tag at the appVersion default explicitly for the no-floating-tags admission rule). Webhook certs self-rotated by the operator (no cert-manager need). Manager sizing audit: 7d peak 6.1m/65Mi — 15m/96Mi req, limits 1.5×. Provisional resources — audit after burn-in |
-| valkey-operator 0.6.0 | Helm chart, `valkey` HelmRepository | Cleanest chart adopted so far: CRDs in `crds/`, admission-clean by default, house-convention resources. Only values: `metrics.serviceMonitor.enabled` — nests under `metrics.` (a top-level `serviceMonitor:` is silently ignored; caught by the missing SM after a green install). Sizing: 10m/35Mi req, limit 53Mi (fresh VPA 35Mi, cmdshift/platform#219; original audit 7d max 30Mi × 1.2). Metrics SM: the metrics collector scrapes the metrics service |
-| strimzi-kafka-operator 1.3.1 | Helm chart, `strimzi` HelmRepository (**OCI** — `oci://quay.io/strimzi-helm`, chart name appends as the repo path; version must match the OCI tag exactly) | Kafka operator (`Kafka`/`KafkaTopic`/`KafkaUser`/… CRs, 10 CRDs) — nothing instantiated (Kafka CR is a follow-up). Chart ships CRDs in `crds/` (~838KB, never in the release secret → 1MB cap doesn't apply) — no `skipCRDs`, no child kustomization; the valkey pattern: HelmRelease `install.crds: Create` + `upgrade.crds: CreateReplace` (flux defaults to create-only — without it chart bumps skip CRD upgrades). No hook Jobs, no webhooks, no cert-manager need, Restricted-PSS security contexts by default. Images all `quay.io/strimzi/*` — already in the angos map. **Out of the `exec-deny-list-datastores` scope by necessity**: the operator's entrypoint execs `env→bash→script` (no values knob for the chain; the run script computes JVM heap from container memory before exec'ing java), so deny-list enforcement kills every startup — tetragon selectors can't exempt one binary (no argv/parent-chain matching that survives image bumps). The operator stays admission-restricted and exec-inventory (cluster-wide monitor) still records its execs; future Kafka CR pods don't carry the chart's instance label either, so they're out of scope too. Sizing: 7d P99 252Mi × 1.2 ≈ 302 / VPA 309 — 15m/320Mi req, limit 1.5× = 480Mi (cmdshift/platform#219); the memory limit drives JVM heap sizing. Provisional — re-check when the first Kafka CR lands. |
-| opensearch-operator 3.0.14 (app 3.0.0) | Helm chart, `opensearch` HelmRepository | OpenSearch operator (`OpenSearchCluster` + 9 policy/user CRs, 10 `opensearch.org` CRDs) — nothing instantiated (cluster CR is a follow-up). CRDs render from `templates/` into the release secret (CNPG shape) but **fit the 1MB cap only with `legacyAPI.enabled: false`** — chart defaults carry the 10 deprecated `opensearch.opster.io` CRDs and render 1.21MB (install fails); legacy off = 660KB. **Bump gate: `helm template | wc -c` must stay <1MB on every chart bump** — the `opensearch.org_opensearchclusters` CRD alone is 588KB and growing. Do NOT reach for the CNPG child-kustomization escape hatch: upstream `opensearch-operator/config/crd` also ships a full `servicemonitors.monitoring.coreos.com` CRD copy (controller-gen v0.6.2) that would install a foreign `monitoring.coreos.com` CRD into the cluster (no `monitoring.coreos.com` CRD exists in the cluster — CRD pollution); vendoring org-only files = regen burden. Webhook (Fail, fires only on `opensearch.org` CRs) is **cert-manager**, not self-rotating like CNPG — a live `lookup` in the chart fails hard when the cert-manager API is absent, so `datastores.yaml` dependsOn carries `certificates`; the chart renders a self-signed namespaced Issuer + Certificate. Restricted-PSS needed values (seccompProfile pod+container, caps drop ALL); image is distroless (`USER 65532`, entrypoint `/manager` direct — inside the exec-deny-list scope, unlike strimzi). Metrics bind localhost:8080 (apiserver-proxied; SM is a follow-up when a cluster CR lands). Manager sizing: 15m/61Mi req, limit 92Mi (fresh VPA 61Mi, cmdshift/platform#219). Provisional — audit when the first cluster CR lands. |
+## datastores
 
-The rabbitmq cluster + messaging-topology operators (cmdshift/platform#49) were removed for the NATS stack (cmdshift/platform#52), the NATS stack for the emqx-operator (cmdshift/platform#64), and the emqx-operator for the strimzi-kafka-operator (cmdshift/platform#166). Removal mechanics differ: the rabbitmq vendored renders carried their CRDs under this kustomization's `prune: true` (deployments, webhooks, certs, CRDs pruned in one reconcile); the nats charts shipped their CRDs in `crds/` dirs, which helm uninstall keeps — the nack `nats.io` CRDs and the nats JetStream PVC were deleted by hand post-reconcile (same manual sweep as the kubeblocks rejection). The emqx removal needed **no** sweep: its CRDs were the inventory of the `emqx-operator-crds` child Kustomization, and deleting that object cascaded GC through them even though it carried `prune: false` — the finalizer removes managed objects on Kustomization deletion regardless (mechanics + landmine: [crds README](../crds/README.md)).
+### Traps
 
-**Strimzi operator random restarts are (usually) by design**: the operator intermittently exits 1 on leader loss after a 401 Unauthorized on the Lease GET (kube-apiserver token validation) — transient and self-healing via the Deployment restart. It explains seemingly random restarts, and it matters for upgrades: an upgrade landing inside a 401 burst window can re-wedge the release (see the ResourceQuota-deadlock upgrade repair, cmdshift/platform#186). Correlate restarts with apiserver auth latency before treating them as a fault.
+- **The first CR is a sizing event**: when the first operator-scheduled datastore lands (e.g. Kafka brokers + entity operator + PVCs), it must fit `ResourceQuota/compute`, `datastores-config` gains `healthCheckExprs` for it, and the operator sizing gets re-audited.
+- **CR-managed pods** take resources and securityContext in the CR spec, not in helm values.
+- **A CRD-heavy first reconcile runs a discovery stampede against the apiserver** (24 CRDs in one operator's case): stacked with hourly scans and the nightly backup it stalled the apiserver in ~3-min waves on the shared local VM — a sizing reason the repo takes single-purpose operators only.
 
-## Group wiring
+### Facts
 
-- **Strimzi image tags can be silently re-pushed on quay — verify the mirror digest on every strimzi chart bump** (cmdshift/platform#263): quay tag `1.3.1` was silently re-pushed (the release-notes SBOM digest `55f43849…` is the *vulnerable* original build; the fixed rebuild is `55460ee2…`, aliased `1.3.1-1`). The release-notes SBOM documents the OLD digest — never trust it; the fix boundary is the rebuild, not the release. Verification ritual: HEAD the mirror (`registry.cloud.test/v2/quay/strimzi/operator/manifests/<tag>`, `docker-content-digest` header) and compare the on-cluster pod's `imageID` against it — both must show the same digest. 1.3.0 is NOT fixed (both CVE-2026-114406 ca-certificates and CVE-2026-114938 java-21-openjdk still vulnerable) — skip it; 1.3.1 is the first fixed chart (SBOM + live `rpm -q` verified). Upstream repo is now `strimzi/strimzi-kafka-operator`.
+- **dependsOn**: `namespaces`, `sources`, `crds` (the CNPG CRDs), `certificates` (the opensearch-operator chart's render-time lookup needs the cert-manager API), `networking`, `security-config`. `crds` gates nothing beyond that: the charts don't render-lookup CRDs, and the fail-closed webhooks fire only on their own CRs.
+- **CNP** `networking-config/datastores.cilium-network-policy.yaml`: egress kube-apiserver + intra-ns for every pod (`endpointSelector: {}`). Ingress isn't default-denied, so future cross-namespace Kafka/OpenSearch/Postgres/Valkey clients connect without a CNP change.
+- **Images** all run through the caching registry.
 
-`datastores.yaml` dependsOn `namespaces, sources, crds` (the vendored CNPG CRDs live there), `certificates` (the opensearch-operator webhook is cert-manager-issued — the chart fails its render-time lookup without the API), `networking`. The CRD group does **not** gate the operators beyond that: the charts don't render-lookup CRDs and the fail-closed webhooks only fire on CNPG CRs, so no hard ordering is needed between `crds` and this group. CNP in `networking-config/datastores.cilium-network-policy.yaml` (egress kube-apiserver + intra-ns) — covers every pod in the namespace (`endpointSelector: {}`), no per-workload selectors; ingress isn't default-denied, so future cross-namespace MQTT/Kafka/OpenSearch clients connect without a CNP change. The `ResourceQuota/compute` in `datastores-config/` fits the four operators; it gets re-checked when the first Kafka CR lands (brokers + entity operator + PVCs).
+## cloudnative-pg
 
-## KubeBlocks — aborted, not adopted (historical, cmdshift/platform#49)
+### Traps
 
-Adopted as the "KubeBlocks Redis" line of the issue, then rejected: a multi-engine operator (2 Deployments, 28 CRDs, 9 inert Addon CRs, a dataprotection controller) is the opposite of single-purpose. Replaced by valkey-operator. Abort mechanics worth knowing for any future rejection (full story in the adopting-a-chart runbook): the chart `lookup`s its Addon CRD at render time and ships no CRDs anywhere (helm-controller renders without API discovery → install fails until CRDs exist); the `tools` initContainer hardcodes no securityContext (postRenderers SMP, verify locally — a silently-unmatched patch reproduces the identical admission denial); cleanup is manual (partial-apply leftovers + the CRDs — the crds group is prune:false; helm never removes CRDs); deleting the release's storage secrets mid-recovery wedges remediation (`missing target release for rollback` — the `helmrelease-stuck` skill).
+- **CRDs exceed the 1MB release-secret cap**: the chart renders 1.27MB with its CRDs (they live in `templates/`), so `crds.create: false` and the 11 CRDs install via the `cnpg-crds` child kustomization ([crds](../crds/README.md)), built from upstream `config/crd` at the tag in `manifests/sources/cloudnative-pg-crds.git-repository.yaml`. Bump that tag in lockstep with the chart's appVersion.
+- **The image tag is pinned explicitly** (`image.tag`, the appVersion default) for the no-floating-tags admission rule; move it with the chart.
+
+### Facts
+
+- Webhook certs self-rotate in the operator (no cert-manager).
+
+### Sizing
+
+- Manager 7d peak 6.1m/65Mi: requests 15m/96Mi, limits 1000m/144Mi (memory 1.5×). Provisional until a cluster CR runs.
+
+## valkey-operator
+
+### Traps
+
+- **Metrics values nest under `metrics.`**: a top-level key is silently ignored (a top-level `serviceMonitor:` produced no ServiceMonitor after a green install).
+
+### Facts
+
+- **Clean chart**: CRDs in `crds/`, admission-clean by default, house-convention resources. HelmRelease `install.crds: Create` + `upgrade.crds: CreateReplace`. `metrics.enabled: true`; the collector scrapes the metrics Service.
+
+### Sizing
+
+- Requests 10m/35Mi, limit 53Mi (VPA 35Mi; 7d max 30Mi × 1.2).
+
+## strimzi-kafka-operator
+
+### Traps
+
+- **Quay tags get silently re-pushed; verify the mirror digest on every bump**: quay re-pushed `1.3.1` with a fixed rebuild (`55460ee2…`, alias `1.3.1-1`), while the release-notes SBOM documents the vulnerable original (`55f43849…`). Never trust the SBOM digest. Ritual: HEAD `registry.cloud.test/v2/quay/strimzi/operator/manifests/<tag>` (`docker-content-digest` header) and compare it with the running pod's `imageID`; both must match. 1.3.1 is the first fixed chart (CVE-2026-114406 ca-certificates, CVE-2026-114938 java-21-openjdk).
+- **Outside the `exec-deny-list-datastores` scope by necessity**: the entrypoint execs `env→bash→script` (the script computes JVM heap from container memory before exec'ing java), with no values knob. Deny-list enforcement would kill every startup, and tetragon selectors can't exempt one binary in a way that survives image bumps. The operator stays admission-restricted, and exec-inventory still records its execs. Future Kafka CR pods don't carry the chart's instance label, so they are out of scope too.
+- **Random restarts are usually by design**: the operator exits 1 on leader loss after a 401 Unauthorized on the Lease GET (kube-apiserver token validation) and self-heals via the Deployment. Correlate restarts with apiserver auth latency before treating them as a fault. An upgrade landing in a 401 burst can re-wedge the release; a quota-blocked surge pod is the other wedge (`## quotas` in datastores-config).
+
+### Facts
+
+- **OCI chart**: the `strimzi` HelmRepository is `oci://quay.io/strimzi-helm`; `version` must match the OCI tag exactly ([sources](../sources/README.md)). Upstream repo: `strimzi/strimzi-kafka-operator`.
+- **CRDs** (10, `Kafka`/`KafkaTopic`/`KafkaUser`/…) ship in `crds/` (~838KB, never in the release secret): HelmRelease `install.crds: Create` + `upgrade.crds: CreateReplace`, since flux defaults to create-only and chart bumps would skip CRD upgrades.
+- No hook Jobs, no webhooks, no cert-manager; Restricted-PSS security contexts by default. Images are `quay.io/strimzi/*`, already in the angos map.
+
+### Sizing
+
+- 7d P99 252Mi × 1.2 ≈ 302Mi / VPA 309Mi: requests 15m/320Mi, limit 1.5× = 480Mi. The memory limit drives JVM heap sizing. Re-check when the first Kafka CR lands.
+
+## opensearch-operator
+
+### Traps
+
+- **CRDs fit the 1MB cap only with `legacyAPI.enabled: false`**: they render from `templates/` into the release secret, and the chart defaults add 10 deprecated `opensearch.opster.io` CRDs (1.21MB, install fails; legacy off = 660KB). Bump gate: `helm template | wc -c` stays under 1MB on every chart bump; `opensearch.org_opensearchclusters` alone is 588KB and growing.
+- **No CNPG-style child kustomization**: upstream `opensearch-operator/config/crd` also ships a full `servicemonitors.monitoring.coreos.com` CRD copy (controller-gen v0.6.2), which would install a foreign CRD (no `monitoring.coreos.com` CRD exists here). Vendoring only the org files means a regen burden.
+- **The webhook is cert-manager-issued**, unlike CNPG's self-rotation: a live `lookup` in the chart fails hard without the cert-manager API, hence `dependsOn: certificates`. The chart renders its own self-signed namespaced Issuer + Certificate. The webhook (`Fail`) fires only on `opensearch.org` CRs.
+
+### Facts
+
+- **CRDs**: `OpenSearchCluster` + 9 policy/user CRs (10 `opensearch.org` CRDs).
+- **Security**: Restricted PSS needs the seccompProfile (pod + container) and caps-drop values. The image is distroless (`USER 65532`, entrypoint `/manager` direct), so it sits inside the exec-deny-list scope.
+- **Metrics** bind localhost:8080 (apiserver-proxied); a scrape job waits for a cluster CR.
+
+### Sizing
+
+- Requests 15m/61Mi, limit 92Mi (VPA 61Mi). Provisional until a cluster CR runs.

@@ -7,12 +7,15 @@
 # and replaced on the next call. A not-ready server is waited out (bounded
 # 2m): the ready check distinguishes "forward up, server not ready" (HTTP
 # non-200) from "forward dead" (refused/timeout). `--stop` evicts the shared
-# forwards. The lifecycle is duplicated in log_query (same
+# forwards. O2 is the metrics AND log store: this tool speaks PromQL to
+# O2's Prometheus-compat API, log_query speaks O2 SQL to the _search API
+# (no LogQL shim). The lifecycle is duplicated in log_query (same
 # svc/openobserve:5080, same auth cache discipline — keep the two in
-# lockstep): this tool speaks PromQL to O2's Prometheus-compat API,
-# log_query speaks O2 SQL to the _search API.
+# lockstep).
 # Queries svc/openobserve ns observability, port 5080; the org is hardcoded
 # `default` (the collectors push to /api/default/, no X-Scope-OrgID header).
+# API path /api/default/prometheus/api/v1/{query,query_range}; ready check
+# /healthz (200 unauthenticated; O2's /ready requires auth).
 # Auth is the O2 Basic token from
 # secret/openobserve-credentials key O2_AUTH_BASIC (rendered by the
 # secrets-server payload), cached at .agents/temp/prometheus_query.o2.auth —
@@ -21,6 +24,7 @@
 #   prometheus_query -v '<promql>'            values only (value + labels, or ts value)
 #   prometheus_query -c '<promql>'            compact: "<pod=... container=...> vals" per line
 #   prometheus_query -r 6h '<promql>'         range over the last 6h (m|h|d), auto step
+#                                             (~30 points, min 60s); always "until now"
 #   prometheus_query --start <epoch> [--end <epoch>] [--step <s>] '<promql>'
 #                                             range with explicit bounds (epoch seconds;
 #                                             end defaults to now; step defaults to
@@ -28,13 +32,67 @@
 #   prometheus_query -a                       O2 alert states, TSV with a header row:
 #                                             name level level_since last_outcome
 #                                             last_satisfied_at last_triggered_at ("-" = never)
-#   prometheus_query -a <name>                one O2 alert's full JSON
+#   prometheus_query -a <name>                one O2 alert's full JSON (condition, frequency, period)
 #   prometheus_query --stop                   evict the shared forwards
-# Exit 0 = query ran (raw: check the JSON for emptiness and .status; -v/-c:
-# empty output = no series), 1 = forward failed to establish, the server
-# stayed not-ready for 2m, auth failed after a token refetch, or (-a <name>)
-# no alert by that name, 2 = usage error, 3 = -v/-c/-a only: O2 answered
-# with an error (bad PromQL, HTTP non-200) — the message is on stderr.
+# Curl budget: 15s instant, 60s range. Explicit bounds suit drill and
+# fire-latency windows that -r can't express.
+# -a reads GET /api/v2/default/alerts over the same forward + auth cache:
+# the alert-side complement to mailpit (mail shows only what fired; -a shows
+# level ok/critical, level_since, last_outcome, and whether a detector has
+# evaluated yet). Timestamps are O2 micros rendered UTC; last_satisfied_at
+# is null ("-") on detectors that never matched. Read-only by design: an
+# edit to an openobserve-sync alert (create-only by name) still needs a
+# manual O2-API delete (velero-ops skill), deliberately not wrapped here.
+# Exit 0 = query ran (raw: O2's JSON verbatim — check it for emptiness and
+# .status; -v/-c: empty output = no series), 1 = forward failed to
+# establish, the server stayed not-ready for 2m, auth failed after a token
+# refetch, or (-a <name>) no alert by that name, 2 = usage error, 3 =
+# -v/-c/-a only: O2 answered with an error (bad PromQL, HTTP non-200;
+# -a: the alerts API) — the message is on stderr.
+# O2 query traps:
+#   - Label translation: the OTel prometheus receiver maps job ->
+#     service_name (+ service_namespace), instance -> service_instance_id /
+#     server_address; metric-defined labels (pod, namespace, container,
+#     device, policy, ...) survive as-is. No `job` label exists on O2 series:
+#     `count by (job) (up)` returns one empty-label row, and missing labels
+#     MATCH negative regex selectors (`up{job!~""}` selects everything).
+#     Group by service_name.
+#   - Metric shape depends on the scrape path. kubelet-cadvisor metrics keep
+#     native names + labels (container_cpu_cfs_throttled_periods_total
+#     {namespace=,container=}: cpu_audit's throttle query), but the
+#     gateway's cadvisor keep-regex passes ONLY container_fs_* +
+#     container_cpu_cfs_*, so O2 has no cadvisor container_memory_* series.
+#     Memory gauges come from the kubeletstats receiver at both levels:
+#     k8s_pod_memory_working_set / k8s_pod_memory_rss (pod) and
+#     container_memory_working_set (container; the per-container P99 shape
+#     for sizing), OTel-translated on name and labels (k8s_namespace_name,
+#     k8s_pod_name, k8s_node_name, service_name; container-level series add
+#     k8s_container_name). Legacy names return empty; legacy-label
+#     selectors on translated metrics silently match WRONG series (a
+#     namespace= selector on a translated memory metric returned kube-system
+#     pods). Select the OTel labels and sanity-check one series against
+#     `kubectl top`. Some series carry no k8s_container_name (velero
+#     server), so a container selector can quietly select nothing.
+#   - Coverage holes in -r output are environment outages (macOS lid sleep,
+#     a dead store companion such as rustfs Exited(137) leaving O2 unable to
+#     flush), not query bugs; -r also under-samples short bursts. Diagnostic
+#     order, burst evidence via instant *_over_time, and outage-polluted VPA
+#     targets: the resource-sizing skill.
+# Token discipline: the O2 Basic token only ever rides the curl -H argument;
+# error messages echo at most 300 bytes of the O2 response body, never
+# request headers. Verify after any edit: capture every mode, including a
+# forced HTTP 500 (a curl shim that passes /healthz through), and
+# `grep -ci 'basic '` the captures -> 0.
+# Shared-forward lifecycle: reuse requires the PID alive AND still a
+# port-forward (defeats PID recycling) AND the port answering; a
+# wedged-but-alive listener costs ~30s before eviction. No EXIT trap:
+# `--stop` is the hygiene valve. Two simultaneous cold starts both write the
+# lock (one forward orphans until --stop); sequential loops never race.
+# Locks are keyed per service. Local ports are $RANDOM in 20000-20999
+# (log_query 21000-21999, tetragon_probe 22000-22999). Per-service knobs
+# live inside port_forward, set on BOTH the fresh-forward and
+# reused-forward branches: the ready check runs before the query-URL build,
+# so a knob set only at the URL site probes the wrong endpoint on reuse.
 
 usage() {
   echo "usage: prometheus_query [-v|-c] [-r 6h | --start <epoch> [--end <epoch>]] [--step <s>] '<promql>' | prometheus_query -a [name] | prometheus_query --stop" >&2
@@ -95,7 +153,7 @@ stop_forwards() { # evict every forward this tool has recorded
 
 o2_token() { # the O2 Basic token, read from the cluster at runtime — never
   # hardcoded (secret derived from the secrets-server openobserve-credentials
-  # payload; observability README 401 landmine). Cached at AUTH_CACHE so
+  # payload; observability README `## openobserve-credentials`). Cached at AUTH_CACHE so
   # rapid loops don't re-run kubectl per query; a 401 below rm's the cache.
   if [ -s "$AUTH_CACHE" ]; then
     cat "$AUTH_CACHE"
@@ -196,7 +254,7 @@ o2_request() { # max_time url [curl args…] — sets O2_OUT (body) / O2_CODE; a
     out=$(curl -sG -w '\n%{http_code}' --max-time "$max_time" "$url" "$@" -H "Authorization: $token")
     O2_CODE=${out##*$'\n'}
     if [ "$O2_CODE" = 401 ]; then
-      echo "O2 rejected the token even after a refetch — re-encode the collector values (observability README 401 landmine)" >&2
+      echo "O2 rejected the token even after a refetch — the openobserve-credentials secret is wrong or stale (observability README ## openobserve-credentials)" >&2
       return 1
     fi
   fi

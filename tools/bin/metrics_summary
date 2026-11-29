@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Post-scrape-change verification summary — the check repeated after every
-# collector scrape edit: per-family up-target counts from O2 (grouped by
-# service_name — the OTel receiver translates job → service_name) and the
-# series total.
+# collector scrape edit or chart metrics toggle: per-family up-target counts
+# from O2 (grouped by service_name — the OTel receiver translates job →
+# service_name and no `job` label survives on O2) and the series total.
+# Eyeball the families and per-replica target counts (cilium-agent/kubelet
+# = node count). There is no Watchdog line: the heartbeat is O2's `watchdog`
+# alert in mailpit.
 # Sits on prometheus_query's shared forward — no own plumbing.
 #   metrics_summary                    one line per family: "<n> family" sorted by name
 #   metrics_summary -t                 + TOTAL line
 #   metrics_summary --raw '<promql>'   escape hatch: any instant query, compact form
 # Exit 0 = query ran (empty output = no series — investigate), 1 = forward
-# failed, 2 = usage error, 3 = O2 rejected the query (prometheus_query -c).
+# failed, 2 = usage error, 3 = O2 rejected the query (passed through from
+# prometheus_query -c, e.g. a bad --raw query).
 set -euo pipefail
 
 usage() {

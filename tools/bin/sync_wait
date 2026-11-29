@@ -1,19 +1,32 @@
 #!/usr/bin/env bash
 # Wait until locally-changed manifests have actually landed in the flux
-# bucket — run BEFORE flux_wait. The sync mirror is a ≤5s poll and the
-# Bucket source pulls on its own schedule, so reconciling without sync_wait
-# can still race a fresh edit — a reconcile against a stale artifact fails
-# confusingly or, for a helm release, churns upgrade/rollback cycles.
+# bucket — run BEFORE flux_wait. The sync mirror is a ≤5s polling re-mirror
+# and the Bucket source pulls on its own schedule, so reconciling without
+# sync_wait can still race a fresh edit — a reconcile against a stale
+# artifact fails confusingly or, for a helm release, churns upgrade/rollback
+# cycles.
 #
-#   sync_wait                  # wait for every uncommitted change under manifests/
+#   sync_wait                  # every changed file under manifests/, untracked included
 #   sync_wait <path>...        # wait for specific files (repo-relative or absolute)
 #
 # Compares sha256 of each local file against `rustfs cat main/flux/<path>`
-# (deleted files: converged when the bucket object is gone). Bounded poll
-# (SYNC_WAIT_TIMEOUT, default 120s) echoing progress; exit 0 = converged,
-# 1 = timeout (still-stale files listed + diagnose hint), 2 = usage.
-#
-# Nothing to do (no changes) exits 0 immediately.
+# (deleted files: converged when the bucket object is gone). Renames are
+# tracked on both sides: the new path must match, and the old path converges
+# when its bucket object is gone. Explicit args are validated first: a
+# nonexistent file, a directory, or a file unknown to HEAD is a usage error.
+# Bounded poll (SYNC_WAIT_TIMEOUT, default 120s) echoing progress. Nothing to
+# do (no changes) exits 0 immediately.
+# A timeout is never a dropped event (the mirror re-polls): check the sync
+# container (stopped?) and the storage container (rustfs down?). A
+# `rustfs cat` content-marker spot-check is optional insurance.
+# LANDMINE: bucket parity is not artifact freshness. The source-controller
+# artifact lags the bucket until its next 5m poll, and groups reconcile
+# against the previous artifact, so sync_wait OK + flux_wait all-Ready can
+# both pass while the edit never applied (only symptom: unchanged live
+# state). When a change must land now, run `flux reconcile source bucket
+# main` between sync_wait and flux_wait.
+# Exit 0 = converged, 1 = timeout (still-stale files listed + diagnose
+# hint), 2 = usage.
 
 set -euo pipefail
 

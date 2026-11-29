@@ -1,12 +1,8 @@
-# Local cluster notes
+# manifests/clusters/local
 
-This file used to be the decision log; it's been split by audience — nothing was dropped:
+The local cluster's overlay: one `<group>.yaml` flux Kustomization CR and one `<group>/` overlay dir per group, the root `kustomization.yaml` (the CRs in dependency order), and `flux-config/` (the root `Kustomization/local` and `Bucket/main`). Layout and cross-cutting conventions: [manifests/README.md](../../README.md).
 
-- **Dated narrative** (what/when/why, incident stories, audit results, open follow-ups): [CHANGELOG.md](../../../CHANGELOG.md)
-- **Per-group decisions**: `README.md` in each `manifests/bases/<group>/` (one home per group, even where values physically live in `clusters/local/<group>/` — [networking](../../bases/networking/README.md), [policies](../../bases/policies/README.md), [secrets](../../bases/secrets/README.md), [certificates](../../bases/certificates/README.md), [storage](../../bases/storage/README.md), [datastores](../../bases/datastores/README.md), [observability](../../bases/observability/README.md), [backups](../../bases/backups/README.md), [security](../../bases/security/README.md), [flux](../../bases/flux/README.md), plus the `-config` overlays and namespaces/crds/sources)
-- **Cross-cutting conventions + hardening-deviations baseline**: [manifests/README.md](../../README.md)
-- **Incident post-mortems**: [runbooks/local/incidents.md](../../../runbooks/local/incidents.md)
-- **Local-only settings inventory**: the group READMEs (markers `# remove in the cloud` / `# true in the cloud` at the value); the cloud-side actions live in [manifests/clusters/cloud/notes.md](../cloud/notes.md)
-- **Procedures**: [runbooks/local/](../../../runbooks/local/) and the skills in `.agents/skills/`
-
-Going forward: dated learnings append to the CHANGELOG; timeless decisions update the matching README — see AGENTS.md → Docs map.
+- **Group decisions**: `manifests/bases/<group>/README.md`, one home per group even where the values live in `clusters/local/<group>/`. Index: `## Dependency order` in [manifests/README.md](../../README.md).
+- **Local-only settings**: the `# remove in the cloud` / `# true in the cloud` markers at the value, explained in the group READMEs. Cloud-side actions: [manifests/clusters/cloud/notes.md](../cloud/notes.md).
+- **Dated changes**: [CHANGELOG.md](../../../CHANGELOG.md). **Procedures and lessons**: [runbooks/local/](../../../runbooks/local/) and the skills in `.agents/skills/`.
+- New learnings go where AGENTS.md → Docs map says: timeless facts into the matching README, dated one-liners into the CHANGELOG.

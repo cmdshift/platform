@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Audit kustomization.yaml registration: every *.yaml in a kustomize dir must
-# be referenced somewhere in that dir's kustomization.yaml — the guard for the
-# "silently never deployed" orphan. Values files
-# are excepted mechanically: any basename appearing as a scalar anywhere in the
+# be referenced somewhere in that dir's kustomization.yaml, because an
+# unregistered file silently never deploys. Values files are excepted
+# mechanically: any basename appearing as a scalar anywhere in the
 # kustomization (resources, generator `key=file` inputs, patches, helmCharts)
-# counts as registered. Also flags registrations pointing at missing files.
-# Excepted by name: local.kustomization.yaml in flux-config dirs (the root
-# Kustomization CR is terraform-applied via the HCL twin in
-# cluster/local/bootstrap/main.tf — see manifests/bases/flux/README.md).
+# counts as registered. Excepted by name: local.kustomization.yaml in
+# flux-config dirs (the root Kustomization CR is terraform-applied via the
+# HCL twin in cluster/local/bootstrap/main.tf; see manifests/bases/flux/README.md).
 #   kustomization_audit [path]   # default manifests/
-# Prints per-dir OK / FAIL lines and exits 1 if any dir fails; exit 0 = all
-# clean, exit 2 = usage error. (yaml_lint is the parse-check step; this is the
-# registration-check step before reconcile.)
+# Failure shapes:
+#   FAIL: <file> — not in kustomization.yaml                     # unregistered
+#   FAIL: <kustomization.yaml> — <entry> points at missing file  # broken registration
+# Prints per-dir OK / FAIL lines. yaml_lint is the parse-check step; this is
+# the registration-check step before reconcile.
+# Exit 0 = all clean, 1 = any dir fails, 2 = usage error.
 
 usage() {
   echo "usage: kustomization_audit [path]" >&2

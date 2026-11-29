@@ -1,179 +1,316 @@
 # Cloud cluster notes (self-managed Talos)
 
-Things to do differently from the local Talos-in-Docker cluster when standing up a cloud cluster. The inventory of deliberately local-only settings lives in the `manifests/bases/<group>/README.md` files (grouped by workload; cross-cutting conventions + the hardening-deviations baseline in `manifests/README.md`).
+What a cloud cluster does differently from the local Talos-in-Docker cluster, one `## <component>` per local component, so `grep '^## <component>'` lands here from the group README. Local-only settings carry `# remove in the cloud` / `# true in the cloud` at the value and are explained in `manifests/bases/<group>/README.md`; the accepted hardening deviations are `## Hardening deviations` in [manifests/README.md](../../README.md).
 
-Cluster-specific scalars in bases are `${VAR}` tokens substituted by each cluster's own group Kustomization CR (`spec.postBuild.substitute` — cmdshift/platform#191, cmdshift/platform#197): a cloud cluster declares its own values in `manifests/clusters/cloud/<group>.yaml` CRs, no base edits. The local companion values to replace: the networking-config FQDN set (s3/smtp/registry/secrets/auth `.cloud.test`) and the backups CronJob endpoint/region/cluster-name.
+## cloud
 
-## Storage: local-path reclaim policy + volume binding (from cmdshift/platform#12)
+### Traps
 
-Both `reclaimPolicy` and `volumeBindingMode` are **StorageClass-level** settings — there is no per-PVC override in general use:
+- **Mirror the group layout and dependency order**: same groups, same channels, same `dependsOn` edges (`dependency_audit` checks them), including `autoscaling` as its own early group. Observability is one `observability` / `observability-config` pair, and operators install into the namespace named after their group. A deviation gets documented here.
+- **Kernel-compat gate before any eBPF-probe workload**: an eBPF auto-instrumentation agent panicked the local host kernel (7.2), the same constraint class as the cilium pin. Verify kernel compatibility on the cloud nodes first; such a workload also needs privileged PSS and a PolicyException covering capabilities, host namespaces, host paths, privileged, run-as-non-root, and seccomp.
 
-- `volumeBindingMode: WaitForFirstConsumer` — non-negotiable in a multi-node cloud cluster: volumes must bind after pod scheduling so they land on the node the pod runs on. (We already default this locally, so it carries over as-is.)
-- `reclaimPolicy` — the PV snapshots the class's policy at provision time. Changing the class later only affects newly provisioned PVs; existing PVs keep `Delete` (or `Retain`) until patched individually.
-  - Selective overrides: a separate `local-path-retain` class for data that can't be regenerated, or patch the PV's `persistentVolumeReclaimPolicy` directly. A PVC-level `spec.persistentVolumeReclaimPolicy` field exists upstream (KEP-3939, alpha in 1.32, feature-gated) — verify its status in our k8s version before relying on it.
-  - Keep `Delete` as the class default in the cloud too: `Retain` everywhere trades accidental-deletion safety for a steady accumulation of `Released` PVs nobody cleans up. Protect the few volumes that matter, not all of them.
+### Facts
 
-Bigger caveat first: local-path is node-local with no replication — a lost node is a lost volume. In the cloud it's only appropriate for rebuildable state (caches, scratch); durable data belongs on replicated storage or off-cluster S3 (the velero → rustfs pattern we already use locally). Decide the real storage story before spending time tuning local-path policy.
+- **Per-cluster scalars are `${VAR}` tokens**: the cloud declares its own values in `manifests/clusters/cloud/<group>.yaml` Kustomization CRs (`spec.postBuild.substitute`), with no base edits (`## ${VAR} tokens` in [manifests/README.md](../../README.md)). Substituted groups: `networking-config` (`S3_FQDN`, `SECRETS_FQDN`, `AUTH_FQDN`, `SMTP_FQDN`, `REGISTRY_FQDN`) and `backups` (`S3_ENDPOINT`, `AWS_REGION`, `CLUSTER_NAME`).
+- **valuesFrom layout carries over**: configMapGenerator → `valuesFrom`, values in plain `<release>-values.yaml` per overlay dir, per-entry `disableNameSuffixHash` and the watch label (`## valuesFrom` in [manifests/README.md](../../README.md)). `HELM_VERIFY_ROOT=manifests/clusters/cloud helm_verify` renders the cloud overlays.
+- **Quotas, VPAs, PolicyExceptions, and TracingPolicies are base-layer plain manifests** (no tokens, no valuesFrom, no overlay references), so the layering needs no cloud adjustment; their values do (`## quotas`, `## policies-config`).
 
-**Velero + local-path volume data — solved locally with a one-annotation fix** (drilled, runbooks/local/velero-backups.md): velero FSB skips hostPath PVs, and local-path-provisioner defaults to hostPath — but its `defaultVolumeType: local` StorageClass annotation makes it emit `local` PVs, which velero FSB backs up natively (no CSI plugin needed). The local StorageClasses carry the annotation; the cloud cluster needs the same on its StorageClasses if it keeps local-path. Velero's temporary data mover pods need resources (`node-agent-config` configmap) and a PolicyException scoped by the `velero.io/pod-volume-*` labels.
+## companions
 
-**Velero volume scope: the `volume-policy` resource policy (cmdshift/platform#238)**: the base `pvcs` Schedule references `resourcePolicy: configmap/volume-policy`, so the cloud overlay must ship its own `ConfigMap/volume-policy` in `backups` (same name, exactly one data key, `version: v1`). Keep the openobserve `pvcLabels` skip (if O2 keeps a PVC) and the `emptyDir`/`ephemeral` skip first (first match wins), then a `snapshot` rule for the CSI StorageClasses (`storageClass: [<vultr SC names>]` or `csi: {driver: <vultr block driver>}` — verify the driver/SC names on the cloud cluster). The `snapshot` action overrides the base `snapshotVolumes: false` per volume. Prerequisites: velero `--features=EnableCSI`, the external-snapshotter CRDs/controller, one VolumeSnapshotClass per driver labelled `velero.io/csi-volumesnapshot-class: "true"`, and a `snapshotMoveData` decision (data mover to object storage vs snapshots left in provider block storage — the RPO/off-site question for the parity ledger). Never put `csi` in a `volumeTypes` skip rule: it matches CSI-backed PVs too and would skip every CSI PVC.
+### Facts
 
-Velero's kopia repo-maintenance Jobs are admission-checked too (velero builds their pod spec internally with no securityContext/resources) — the local fix-first hardening in `velero-values.yaml` carries over as-is, with one image-derived caveat: `runAsUser: 1002` was read out of the v1.18.1 image's `/etc/passwd` (USER `cnb` is non-numeric, so kubelet can't verify bare `runAsNonRoot`; the image has no shell — use `docker create` + `docker export` to read it). Re-resolve the uid on any velero image bump. Retention carries over too: the `pvcs` schedule's 72h TTL keeps at most 3 backup generations live (cmdshift/platform#109).
+- **None of the `cluster/local/` companions exists in the cloud** (rustfs S3, the secrets server, the `load` haproxy, mailpit, the sync container, the caching registry, rauthy). Every consumer of their endpoints points at a cloud service instead.
+- **Overlay literals to replace** (not tokens): Bucket `main` endpoint (`clusters/local/flux-config/main.bucket.yaml`); ClusterSecretStore `main` URL; BSL `default` `s3Url` and region; O2 `ZO_S3_SERVER_URL`, `ZO_SMTP_*` host and the `alerts@cloud.test` sender; the oauth2-proxy `oidc_issuer_url`; trivy-operator `dbRegistry`, `javaDbRegistry`, and the registry mirror map (`registry.cloud.test/<upstream>`).
+- **Base literals**: the openobserve-sync Job image `registry.cloud.test/platform/openobserve-sync:default` and the email destination recipient `admin@cloud.test` (`bases/observability-config/openobserve-sync/`). The cloud overlay rewrites both (kustomize `images:` and a patch).
+- **rustfs** → provider object storage over TLS. Nothing is hand-sized: the local rustfs container runs without a docker memory cap.
+- **secrets server** → the cloud secret backend behind ClusterSecretStore `main` (`## secrets`).
+- **`load` haproxy and its TLS** (`*.cloud.test` on :443, a wildcard leaf from the terraform-managed platform intermediate in `cluster/local/certs/`, root CA host-provisioned with `step`) → a real LB or Gateway-API ingress; nothing to port.
+- **Plain :80**: local machine clients (flux bucket, ESO store, velero BSL, registry mirror) use :80 deliberately. Cloud endpoints are TLS, so every consumer needs the platform root CA in its trust store (a mounted secret, not a :80 dodge).
+- **mailpit** → a real SMTP relay (`## openobserve`); **sync container** → the cloud's flux source (`## flux`); **caching registry** → direct pulls (`## registry`); **rauthy** → an in-cluster IdP (`## auth`).
 
-Velero's data-mover hosting pods hardcode `TerminationGracePeriodSeconds: 0` in velero's source (v1.18.1 exposer builders — no values knob, no upstream issue), so wherever `require-graceful-termination` (or any tgps floor) is enforced, the velero PolicyException must also carry that policy's ref — the local one does (cmdshift/platform#111). The velero alerts carry over as OpenObserve detectors (partial-failure counter + last-success staleness + repo-maintenance rule — the semantics are in `manifests/bases/observability/README.md`; the old mimir-rules encoding went with cmdshift/platform#171; the local detectors live in `observability-config/openobserve-sync/alerts/` — the openobserve-sync Job's JSONs are the cloud-side template, cmdshift/platform#206). The local stale detector has **no absence arm** (not expressible in O2 promql conditions), so a never-fully-succeeded schedule raises no alert there (a silently-skipping one only if an earlier success left a gauge sample to age — unverified) — the cloud needs a detector that covers it (cmdshift/platform#231).
+## talos
 
-**Volume expansion**: the local classes set `allowVolumeExpansion: false` because local-path-provisioner has no expansion code at all (a `true` value just wedges any PVC resize forever — evidence in `manifests/bases/storage/README.md`). Any real CSI StorageClass in the cloud (EBS, Ceph, …) expands natively — set `allowVolumeExpansion: true` there, and size local-path-hosted stateful workloads for the recreate-with-bigger-PVC path if any stay on local-path.
+### Traps
 
-## Admission policy: graceful-termination floor (local: `require-graceful-termination`, cmdshift/platform#89)
+- **KPR before kube-proxy removal**: `kubeProxyReplacement: true` is live everywhere and pairs with Talos `proxy.disabled: true`. Talos stops rendering kube-proxy but never deletes an applied DaemonSet, so a cluster that booted with it needs a one-time `kubectl -n kube-system delete ds kube-proxy`, after KPR is live: the ClusterIP DNAT gap makes coredns unreachable and flux deadlocks.
+- **Controller-manager/scheduler `bind-address: 0.0.0.0`** (`cluster/local/nodes/templates/cluster.tftpl.yaml`, so the collector scrapes 10257/10259 by node IP behind TLS + bearer token): on VMs with public IPs, restrict 10257/10259 to the internal CIDR with a firewall or security-group rule.
+- **`allowedKubernetesNamespaces` gates Talos API access only** (SA-secret consumption), not image pulls: Talos 1.13 pull verification is `ImageVerificationConfig` signature rules.
 
-The `terminationGracePeriodSeconds >= 5` ValidatingPolicy carries to the cloud unchanged. The PolicyExceptions for the 1s-terminating system agents (cilium, cilium-envoy, hubble-relay, tetragon) need a keep/drop decision: local keeps them because the docker containers are throwaway and fast node shutdown is the recovery path; cloud Talos nodes with real etcd/quorum roles should re-verify cilium's 1s is still right there (a 1s agent grace on a node draining real workloads is a different trade than on a 2-container test rig).
+### Facts
 
-## Compute quotas + LimitRange (local: `<group>-config/<group>.resource-quota.yaml`, cmdshift/platform#93)
+- **KubePrism ports as-is**: cilium's `k8sServiceHost: localhost` / `k8sServicePort: 7445` is Talos KubePrism, the node-local API load balancer that Talos enables by default on port 7445 (the local templates don't set it; the rendered machine config carries `features.kubePrism: {enabled: true, port: 7445}`). Cilium needs it before pod networking exists. On cloud Talos keep it; re-decide only if KubePrism is disabled there.
+- **Ctrl patches**: `kubernetesTalosAPIAccess.allowedRoles: [os:etcd:backup]` and `allowedKubernetesNamespaces: [backups]` (`## talos-backup`); the OIDC apiserver flags (`## auth`); the audit policy (`## api-audit-log`).
 
-Every local workload namespace carries a `ResourceQuota/compute` sized from local-cluster audit numbers (cmdshift/platform#93; re-audited with 8-day VPA + 7d O2 trend evidence — cmdshift/platform#186; evidence in each group's README, `bases/<group>-config/README.md` since the cmdshift/platform#183 comment sweep). Cloud deltas:
+## bootstrap
 
-- **Re-size and re-scope for the cloud's namespace set** — the cloud namespace layout will differ (and may add CI/ephemeral namespaces); the local quota objects' hard values are local-cluster numbers and must be re-audited there, not carried over. Group/namespace layout reference: locally the observability stack collapsed into one `observability`/`observability-config` pair (cmdshift/platform#120 — metrics+monitoring+logging merged; operators install into a namespace named after their kustomization group) — mirror that collapsed layout in the cloud or document the deviation; if quotas from separate namespaces ever fold into one, rename them (two `ResourceQuota/compute` objects in one namespace would both charge every pod).
-- **The surge-pod clause is checked on all four quota faces** (requests/limits × cpu/memory), not just memory: a rollout surge pod of the namespace's largest Deployment must fit inside every face's remaining headroom. The latest re-audit caught the strimzi wedge still latent on `datastores`' `limits.cpu` after the cmdshift/platform#186 memory repair (evidence in `bases/datastores-config/README.md`); the strimzi repair precedent lives in the datastores README. A quota-exceeded ReplicaSet does not self-heal when the quota is raised — annotate the stuck RS (cmdshift/platform#155).
-- **Local calibration table** (cmdshift/platform#186) — the cloud re-audit's starting evidence; usage is the live quota `used` at audit time, "VPA sum" replaces every container request with its VPA target, P99 is the 7d `quantile_over_time` from O2:
+### Facts
 
-  | ns | hard quota (req.cpu/req.mem · lim.cpu/lim.mem · pods) | usage | VPA-shaped req sum | 7d P99 (dominant) | verdict |
-  |---|---|---|---|---|---|
-  | backups | 300m/2000Mi · 8/3500Mi · 12 | 30m/432Mi · 1500m/752Mi · 3 | ~582Mi | velero 309Mi; kopia jobs ≤91Mi | unchanged |
-  | certificates | 100m/500Mi · 1500m/750Mi · 8 | 30m/224Mi · 600m/336Mi · 3 | ~171Mi | cainjector 73Mi | unchanged |
-  | datastores | 100m/1000Mi · 5/1400Mi · 8 | 55m/520Mi · 3500m/780Mi · 4 | ~480Mi | strimzi 252Mi | **limits.cpu 4→5** (strimzi surge); cmdshift/platform#219 memory faces 800→1000 / 1200→1400 |
-  | observability | 3/10Gi · 20/16Gi · 32 (×2 quotas) | 760m/5856Mi · 6700m/10384Mi · 6 | ~2.6Gi | openobserve 1562Mi, gateway 329Mi | unchanged; pod caps converged 36→32 |
-  | policies | 200m/1500Mi · 8/3000Mi · 10 | 55m/616Mi · 3500m/912Mi · 4 | ~532Mi | kyverno 157Mi | unchanged |
-  | scanning | 2/4Gi · 4/6Gi · 12 | 65m/736Mi · 1500m/1168Mi · 2 | ~483Mi | trivy-operator 336Mi | unchanged |
-  | secrets | 100m/500Mi · 1500m/750Mi · 8 | 30m/192Mi · 600m/288Mi · 3 | ~183Mi | cert-controller 64Mi | unchanged |
-  | security | 1/11Gi · 12/14Gi · 20 | 190m/2752Mi · 3800m/4280Mi · 4 | ~1.7Gi | tetragon 427–483Mi/pod | unchanged |
-  | storage | 100m/200Mi · 500m/400Mi · 4 | 10m/48Mi · 100m/72Mi · 1 | ~35Mi | local-path 21Mi | unchanged |
+- **Readiness gate**: replicate the local bootstrap's `data "http"` poll of the kube API endpoint (CA-pinned, `cluster/local/bootstrap/data.tf`), gating the first kubernetes/helm resources so apply blocks until the API serves instead of needing a wait-and-re-run after node provisioning.
+- **Cilium pin in lockstep**: a terraform-installed cilium is pinned twice (bootstrap variable + HelmRelease `version`); flux adoption converges to the HelmRelease pin, so move both together (`## cilium`).
 
-  Trend-query mechanics for that table (the O2 store quirk): memory P99 reads `container_memory_working_set` with `k8s_namespace_name`/`k8s_container_name` selectors — the kubeletstats receiver's container-level gauge (pod-level twin: `k8s_pod_memory_working_set`; neither is cadvisor's `container_memory_working_set_bytes`, which O2 doesn't carry). The kubeletstatsreceiver family drops unit suffixes from metric names and rewrites labels, and legacy selectors silently match wrong series (caveat in `tools/bin/README.md` → `prometheus_query`). CPU trends: VPA targets + the `cpu_audit` throttle check (clean, ≤4% everywhere) were the evidence — long-window CPU subqueries weren't needed.
-- **The table predates the cmdshift/platform#219 request alignment** (cmdshift/platform#219): workload requests moved underneath it (openobserve 5Gi→2Gi, gateway/agent/ksm, velero 448Mi, trivy 448Mi, tetragon 576Mi, strimzi 320Mi, +8 minor moves; cnpg deferred — outage-polluted VPA). The usage/VPA-sum/P99 columns are the cmdshift/platform#186 audit-time snapshot, deliberately left as history — re-derive from the group READMEs (fresh evidence + `cmdshift/platform#219` refs live there) at the next cloud re-audit rather than carrying these rows forward.
-- **Layering confirmed (cmdshift/platform#186)**: quotas are base-layer plain manifests (`bases/<group>-config/`) with no `${VAR}` tokens, no valuesFrom coupling, and no cluster-overlay references — bases-vs-overlays layering needs no quota adjustment cloud-side; the cloud deltas stay exactly the two bullets above.
-- **LimitRange is the defaults source in the cloud, and not dead code locally either** — locally kyverno Deny-mode admission denies containers missing requests/limits, **but kyverno PolicyExceptions don't skip ResourceQuota admission** (cmdshift/platform#111): a container exempted via PolicyException (no resources, no config knob) is still denied by the `compute` quota, and the only defaults source for it is a LimitRange. `observability` carries `LimitRange/compute-defaults` locally for exactly that case (introduced for the thanos-operator's config-reloader sidecar — the operator is gone since the LGTM migration, cmdshift/platform#128, but the LimitRange stays as the defaults source for any future exception-exempt container). In the cloud add a LimitRange per namespace so bare containers get defaults under whatever admission policy runs there. Quota-vs-exception mechanics: [runbooks/local/adding-a-workload.md](../../../runbooks/local/adding-a-workload.md).
+## auth
 
-## Cilium (local: manifests/bases/networking/cilium.helm-release.yaml)
+### Facts
 
-What must change vs the local helm release:
+- **Local-only**: the rauthy companion (`cluster/local/auth/`, `auth.cloud.test`), the machine-config OIDC patches (`cluster.apiServer.extraArgs` OIDC flags, the planted `/var/etc/oidc/ca.crt` + `extraVolumes` in the ctrl patch), and the `.temp/kubeconfig-oidc` kubelogin kubeconfig all ride the docker topology. No manifest marker applies: the companion is terraform/docker, not flux-managed.
+- **The cloud runs its IdP in-cluster** (a real deployment, not a companion); point the apiserver OIDC flags at that issuer's URL and CA instead of porting the local patch set.
+- **RBAC carries over unchanged**: the `access/` bindings on the OIDC `groups` claim (`platform-admin` → `cluster-admin`, `platform-view` → `view` in `default`); only the issuer behind the claim differs.
 
-- **Chart version: run the latest stable 1.20.x, not the local pin** — the local tree pins `1.21.0-pre.2` only because the Linux test host's kernel 7.2 crashes 1.20.x agents at startup (FnSetRetval verifier rejection, cilium/cilium#48016). Cloud nodes on a normal kernel take the stable release. Note the local pin lives in two places (bootstrap `cluster/local/bootstrap/main.tf` + the flux HelmRelease) and must move in lockstep on any local bump.
-- `kubeProxyReplacement: true` is **no longer a delta** — true everywhere since cmdshift/platform#70 (it's the cilium Gateway API controller prerequisite; locally the bootstrap-era `false` blocked the GatewayClass from ever claiming). In the cloud, pair it with the Talos side the same way: `proxy.disabled: true` in the machine config, then a one-time `kubectl -n kube-system delete ds kube-proxy` — Talos stops rendering kube-proxy but never deletes the already-applied DaemonSet. Ordering: KPR live first, kube-proxy removal second (the ClusterIP DNAT gap between the two makes coredns unreachable and flux deadlocks). A values-only helm upgrade does NOT restart cilium-operator — restart the deployment after the upgrade or the process keeps old startup flags.
-- `k8sServiceHost: localhost` / `k8sServicePort: 7445` → the real control-plane endpoint (Talos cluster/API VIP or a proper LB). The local values point at the per-node docker haproxy fronting the control plane (`cluster/local/nodes/main.tf`) and exist because cilium must reach the API before pod networking exists — a bootstrap chicken-and-egg that doesn't apply on real VMs.
-- `cgroup.autoMount.enabled: false` + `hostRoot` → drop; that's a Talos-in-docker container quirk. Use chart defaults on real nodes.
-- `gatewayAPI.hostNetwork: true` (+ `k8s-role/work` node match) → normal non-hostNetwork gateway API listeners fronted by a cloud LB. The local form exists to publish LB ports on the docker host.
-- `l2announcements` → only if the cloud VMs share an L2 segment; otherwise replace with the LB story above.
-- **Encryption: wireguard (local also reverted to wireguard, cmdshift/platform#41)**. Ztunnel was a local-only 1.21-pre experiment (cmdshift/platform#87) — removed when the local pin moved to stable 1.20.2 (kernel-7.2 startup fix shipped, cilium/cilium#48016). Cloud decision unchanged: stay on wireguard until (a) cilium 1.21 (or later) is GA and validated, then re-evaluate ztunnel with its full CA story — cloud would want cert-manager/SPIRE-managed CA material with real rotation, not a self-signed shortcut; or (b) an app-level mTLS layer is adopted instead. The old CNP `authentication.mode` mutual-auth it would pair with is deprecated in 1.20 / removed in 1.21 (cilium/cilium#47132 — no SPIRE mutual auth anywhere). Ztunnel values/postRenderers/CA certs are deleted from the local manifests — resurrect from git history if 1.21 GA revives the option.
+## registry
 
-Keep as-is (validate under real traffic): wireguard encryption, `ipam.mode: kubernetes`, resource sizing (re-audit — local sizing was tuned for idle test loads, not real traffic).
+### Facts
 
-## Kubescape (removed locally)
-The kubescape operator and all its SecurityExceptions were removed from the manifests tree (too heavy for what it delivered; single-purpose hardening tools are the replacement — see the `manifests/bases/security/README.md`). Do **not** reintroduce it in the cloud: the hardening settings it drove (explicit non-root uid/gid, roFS, caps drop, SA-token off) stay in the manifests, and the accepted-deviations baseline lives in `manifests/README.md` for the replacement tools to audit against.
-- Flux polling: the local cluster loosened the bucket to 5m and kustomization drift-heal to 1h for interactive determinism (single operator, frequent manual `sync_wait` + `flux_wait`). Keep the tighter 1m/10m in the cloud — with multiple operators, frequent drift-heal is the enforcement of everything-in-files.
+- **Cloud nodes pull direct from upstreams**: no angos companion, no wildcard containerd mirror (`RegistryMirrorConfig` `*` with `skipFallback: true`), so the local hard-fail for registries outside the angos map doesn't apply, and `registry_map` is unused. Mechanics: [cluster/local/registry/README.md](../../../cluster/local/registry/README.md) and [cluster/local/nodes/README.md](../../../cluster/local/nodes/README.md) `## machine config`.
+- **Redirect-façade hosts**: `o2cr.ai` is a 302 façade to `public.ecr.aws/zinclabs/openobserve`. Cloud pulls follow the redirect, but keep the real home anyway (one less hop, identical manifests on both clusters).
+- **Locally built images need a real registry** (ECR, GHCR): `platform/openobserve-sync` is built and pushed to angos by `cluster/local/images/`, and the cloud has no angos.
+- **kyverno `global.image.registry: ghcr.io`** works the same without the cache; ghcr is the real upstream behind reg.kyverno.io.
 
-## kube-bench CIS scan (episodic)
+## flux
 
-Carry over as-is: kube-bench as an episodic CLI-style one-shot Job (temp scaffolding pattern — privileged PSS namespace + scoped PolicyException, delete after; spec reference in `cluster/local/.temp/kube-bench-scan/`, method + triage ledger in `manifests/bases/security/README.md`). Pin the benchmark explicitly — kube-bench releases lag k8s (cis-2.0 covers 1.34–1.35 but isn't in a released kube-bench yet; check `docs/platforms.md` per bump).
+### Facts
 
-Cloud deltas — the scan gets **simpler and more truthful** on non-Talos-in-docker nodes: systemd unit paths, `/var/lib/etcd`, and full `/etc/kubernetes/pki` all exist, so the local false-FAIL map (authorization-config file form excepted — that's Talos defaulting, re-verify there) largely disappears; expect near-zero layout noise. Keep the local ledger's real findings on the radar: `--service-account-extend-token-expiration`, scheduler/controller-manager bind addresses, `--kubelet-certificate-authority`. (The 4.3.1 kube-proxy metrics finding dropped out with the kube-proxy removal — cilium KPR=true, cmdshift/platform#70.)
+- **Keep the tight polling**: Bucket 1m, kustomization drift-heal 10m. The local tree loosens them to 5m/1h for interactive determinism (single operator, manual `sync_wait` + `flux_wait`); with multiple operators, frequent drift-heal is the enforcement of everything-in-files.
+- **Source**: the local sync-container → rustfs Bucket path is companion plumbing; the cloud picks its own flux source and keeps the single-writer rule for it.
 
-**Controller-manager/scheduler `bind-address: 0.0.0.0`** (set in `cluster/local/nodes/templates/cluster.tftpl.yaml` so prometheus can scrape 10257/10259 by node IP; protected by TLS + bearer token): on cloud VMs with public IPs, restrict 10257/10259 to the cluster's internal CIDR with a security-group/firewall rule.
+## secrets
 
-## Tetragon (local: `manifests/bases/security/`)
+### Traps
 
-Chart 1.7.1 from the same `cilium` HelmRepository as Cilium — no extra source. Carries over as-is: the release values, the PSS-`privileged` `security` namespace, and the `allow-tetragon-security-contexts` PolicyException scoped to the namespace + `tetragon` prefix (the agent DaemonSet is privileged with host paths `/proc`, `/sys/fs/bpf`, `/sys/kernel/tracing` by design; same shapes exist for cilium/node-exporter today). The `mount-tracefs` init container the local release patches in via `postRenderers` is a **Talos-in-Docker container-mode workaround** (container-mode machined skips the pseudo-fs submounts, so `/sys/kernel/tracing` stays an unmounted sysfs dir) — real Talos mounts tracefs, and the patch's fstype guard (`stat -f -c %t` = `74726163` → no-op) makes it a no-op there: remove-in-the-cloud candidate, rationale in [manifests/bases/security/README.md](../../bases/security/README.md). The `disable-kprobe-multi` agent arg is likewise host-kernel-specific (kernel 7.2 rejects kprobe_multi attach for Override actions on `security_kernel_module_request`) — drop it in the cloud unless the kernel there shows the same attach failure.
+- **ExternalSecrets seeding a Secret that a controller owner-refs first** (CR-managed S3 IAM credentials, for example) use `target.creationPolicy: Merge`, not Create.
 
-Cloud deltas:
-- **gRPC exposure**: the local cluster binds the tetra gRPC listener to node loopback (`tetragon.grpc.address: localhost:54321`) so `kubectl port-forward` + `tetra --server-address localhost:54321` works with zero node-IP exposure. That's acceptable in the cloud too for admin access through the API server, but if anything needs remote gRPC, enable `tetragon.grpc.tls` (chart supports cert-manager/cronJob methods + client-cert enforcement) — never plain TCP on a node IP.
-- **Enforcement TracingPolicies**: observability-first locally; if enforcement policies ship in the cloud, stage them per-namespace (`TracingPolicyNamespaced`) and watch for workload breakage before cluster-wide `TracingPolicy`. Stage-1 observe policies (`security-config/*.tracing-policy.yaml`, all `monitor_only`) carry over as-is; enforcement flips are manifest edits (`spec.options`), never `tetra tp set-mode` (flux is the source of truth). Local kernel findings to re-verify on real nodes: the linuxkit kernel lacks `bpf_lsm_*` BTF symbols so LSM-hook policies are unavailable there (kprobes on the same hooks work) — a cloud Talos kernel likely HAS working BPF-LSM (check `kallsyms | grep bpf_lsm_`), meaning `lsmhooks:` policies are possible there but the local kprobe-based policies still apply unchanged.
-- **Stage-2 flip mechanics** (kernel-modules + exec deny-list flips live locally, cmdshift/platform#28): the `policy-mode` option value is **`enforce`/`monitor`** — `enforcement`/`monitor_only` fail the agent with a load_error on every node; and `spec.options` is a **list of `{name, value}`**, not a map. Policies MUST carry `podSelector` or (with `enable-policy-filter: true`) their events never reach the export sink. The kernel-modules flip uses Override(EACCES) on benign module auto-load requests — every Go runtime probes missing modules on first socket(), so a strict Sigkill on the request hook would kill arbitrary controllers; keep that split in the cloud. **Talos denies `CAP_SYS_MODULE` to containers at runc create** (local finding) — re-verify on cloud nodes: if real module loads are reachable from pods there, the Sigkill path becomes live-fire and the 1-day kill-alert watch per flip is mandatory. The exec deny-list carries over with cloud-specific remapping: scoping is per-policy `podSelector` over pod labels because the 1.7.1 CRD has no `Kube` namespace matcher (upstream `matchWorkloads` with the `k8s:io.kubernetes.pod.namespace` expression is the cleaner shape once the chart/CRD is bumped), the label selectors must match the cloud cluster's actual release labels, and `security_bprm_check` presence must be re-verified in the node kallsyms. The `arg type: file` silent no-op on `security_bprm_check` is chart-version-independent — use `linux_binprm` and grep agent logs for `validation warning` after any new kprobe policy.
-- **Log delivery**: tetragon's export-stdout events land in the log pipeline (alloy→Loki removed at the time; OpenObserve since cmdshift/platform#171) — the local ingestion outage (cmdshift/platform#27) is fixed; see the Logging section below for the carry-over landmine.
-- **Kill-event visibility on 1.7.1** (cmdshift/platform#57, verified live locally): `tetragon_kill_events_total` does not exist in any release — alert on `tetragon_policy_events_total{policy=~"kernel-modules|exec-deny-list-.*"}` instead (restored locally in `observability-config/openobserve-sync/alerts/tetragon_enforcement_kill.json`, cmdshift/platform#206 — the cloud syncs its own copy from the same template). bprm_check enforcement events are **pod-less by design** (pre-exec attribution = the runc fork; namespace `""`), so the exporter denylist drops them from log sinks — the event surfaces are `tetra getevents -o json` (compact renders them as `❓ syscall <node> runc security_bprm_check`) and the metric. The 1.8.0 bump (cmdshift/platform#59) upgrades the alert to `tetragon_tracingpolicy_selector_actions_total`.
+### Facts
 
-## Logging (alloy+loki — removed with the LGTM stack and superseded by OpenObserve, cmdshift/platform#171; see the Observability: OpenObserve section)
+- **ClusterSecretStore `main`** is the ESO webhook provider against the local secrets server (`http://secrets.cloud.test:80/<key>`); the webhook shape, the `:80` requirement, and the URL-encoded-key template are local. The cloud store points at its own backend; keep the `conditions` namespace list and the `<namespace>/<key>` path convention ([secrets-config](../../bases/secrets-config/README.md) `## main`).
+- **Payloads to port**: `observability/openobserve-credentials` carries the derived `O2_AUTH_BASIC` (`## openobserve`); `backups/*` carries the velero and talos-backup S3 keys and the age public key (`## talos-backup`).
 
-Historical: the alloy-logging DaemonSet and the loki release went with the LGTM stack — the cloud's log story is the openobserve-collector agent pushing to O2 (`k8s_logs`), not an alloy/loki rebuild. Two conventions carry over:
+## local-path
 
-- **JSON at the source wherever a knob exists** — velero `configuration.logFormat`, kyverno `features.logging.format`, metrics-server `--logging-format=json` are the live knob set; components without a knob (cilium, cert-manager, local-path) are normalized by the collector pipeline, and lines stay app-native (no metadata-free re-wrapping). Rationale rows: [manifests/bases/observability/README.md](../../bases/observability/README.md).
-- **Verify log delivery from day one** — a silently-broken ingestion path once went unnoticed for days (cmdshift/platform#27, fixed); the cloud equivalent is checking O2 stream ingestion after the first collector rollout (see the Observability: OpenObserve section).
+### Traps
 
-## API audit logging (local: `cluster/local/nodes/files/audit-policy.yaml` + the node-local log collector, cmdshift/platform#90)
+- **`allowVolumeExpansion: false # true in the cloud`**: local-path-provisioner has no expansion code, so `true` wedges any resize forever ([storage-config](../../bases/storage-config/README.md) `## local-path`). Real CSI StorageClasses expand natively: set `true` there. Workloads that stay on local-path keep the recreate-with-bigger-PVC path.
+- **The `defaultVolumeType: local` annotation**: velero FSB skips hostPath PVs, and local-path defaults to hostPath; the annotation makes it emit `local` PVs, which FSB backs up natively (no CSI plugin). Cloud StorageClasses need it if local-path stays.
 
-The reviewed 9-rule audit policy file is the literal Kubernetes Policy body and moves **verbatim** into `KubeAuditPolicyConfig.configuration` once the cloud cluster runs Talos 1.14 (the config-CRD migration — cmdshift/platform#98); on 1.13-style inline config it stays under `cluster.apiServer.auditPolicy` (templated via `templatefile` + `indent`). `cluster.apiServer.auditLog` is not a 1.13 machine-config field — audit log rotation settings are hardcoded apiserver defaults in 1.13 (`--audit-log-maxage=30`, maxBackup 10, maxSize 100), so nothing to set there on either version until 1.14. The node-local audit scrape/mount/capability work carries as-is (ctrl toleration, `DAC_READ_SEARCH` on the 0700 audit dir — now the openobserve-collector agent's filelog path, cmdshift/platform#171); volume control lives in the policy's `level: None` rules for machine heartbeats (`cluster/local/nodes/files/audit-policy.yaml`). The cloud ctrl patches carry `allowedKubernetesNamespaces: [backups]` for SA-secret consumption only — image pulls are not gated by that list (Talos 1.13 moved pull verification to `ImageVerificationConfig` signature rules, cmdshift/platform#234).
+### Facts
 
-## SLO burn-rate alerting (local: `manifests/bases/observability/slo.rules.yaml`, cmdshift/platform#85 — superseded locally by O2 detectors, cmdshift/platform#171; the template shape below is still the reference for any PromQL-based alerting)
+- **Local-path is node-local with no replication**: a lost node is a lost volume. In the cloud it suits rebuildable state only (caches, scratch); durable data belongs on replicated storage or off-cluster S3. Decide the storage story before tuning local-path policy.
+- **`volumeBindingMode: WaitForFirstConsumer`** (local default, carries over) is mandatory multi-node: volumes bind after scheduling, on the pod's node.
+- **`reclaimPolicy` is snapshotted per PV at provision time**: a class change affects new PVs only; existing PVs keep theirs until patched. Keep `Delete` as the class default; `Retain` everywhere accumulates `Released` PVs. Protect the few volumes that matter with a separate `local-path-retain` class or a PV `persistentVolumeReclaimPolicy` patch. A PVC-level `spec.persistentVolumeReclaimPolicy` exists upstream (KEP-3939, alpha in 1.32, feature-gated); verify its status on the cloud's Kubernetes version before relying on it.
 
-The portable parts carry over as-is: the recording-rule/burn-alert template shape (naming `slo:<service>:<sli>:rate<window>` with **underscores**, not `-`; multiwindow multi-burn pairs; the `slo: "true"` routing label) — swap the receiver for the cloud's real one (mailpit is local-only delivery). The local evaluation moved from mimir's ruler — removed with the LGTM stack — to OpenObserve detectors (cmdshift/platform#171); the cilium datapath fast/slow burn detectors are live again in `observability-config/openobserve-sync/alerts/` (restored, cmdshift/platform#206) — the cloud syncs its own copies from that template.
+## velero
 
-## PDBs: the auto-pdb GeneratingPolicy + the kube-system webhook exclusion (local: `policies-config/auto-pod-disruption-budget-multi-replica.generating-policy.yaml`, cmdshift/platform#84)
+### Traps
 
-The `auto-pod-disruption-budget-multi-replica` GeneratingPolicy lands with the manifests — it generates a PodDisruptionBudget (maxUnavailable: 1) for every multi-replica Deployment/StatefulSet in flux-managed namespaces, so cloud databases (the reason the policy exists — cloudnative-pg et al. in `datastores/`) get PDBs without per-workload manifests. Two cloud-side verifications: (1) confirm databases actually get their PDB (check `kubectl get pdb -A` after deploying the first multi-replica database — the policy's generate path is event-driven on create/update, and `evaluation.generateExisting` covers pre-existing ones); (2) any multi-replica workload in **kube-system** needs an explicit PDB manifest, because the CEL policy's fine-grained webhook inherits `config.webhooks.namespaceSelector` from the kyverno values (which exclude kube-system) and **silently generates nothing there** — same on any cluster using that values shape. Escape hatch `pdb.kyverno.io/skip: "true"` for charts shipping their own PDB; split rationale in `manifests/bases/policies-config/README.md`.
+- **Re-resolve `runAsUser: 1002` on any image change**: it was read from the image's `/etc/passwd` (USER `cnb` is non-numeric, so kubelet can't verify bare `runAsNonRoot`). The image has no shell: use `docker create` + `docker export`. The maintenance-Job hardening in `velero-values.yaml` otherwise carries over as-is.
+- **Data-mover pods hardcode `TerminationGracePeriodSeconds: 0`** (velero source, no knob): wherever `require-graceful-termination` or any grace floor is enforced, the velero PolicyException carries that policy too. The exception matches the movers by the `velero.io/pod-volume-*` labels; the movers are sized by `node-agent-config`.
+- **Shared-bucket prefix rule**: `objectStorage.prefix: velero` on the BSL and `S3_PREFIX` on talos-backup apply on any store; BSL validation rejects foreign top-level dirs.
 
-## Traces: tempo (removed with the LGTM stack, cmdshift/platform#171 — OTLP intake now lands on the O2 gateway collector; see the Observability: OpenObserve section)
+### Facts
 
-Historical: the tempo monolithic-mode release, its ExternalSecret credentials wiring, and its Bucket CR went with the LGTM stack; the trace path is now the gateway's OTLP receivers (shape in [manifests/bases/observability/README.md](../../bases/observability/README.md)). What carries over:
+- **nodeAgent `privileged: true`** is local (node snapshots against docker volumes). Re-decide it in the cloud: verify a PodVolumeBackup completes without it, and narrow `allow-privileged-system-workloads` to match.
+- **Retention carries over**: the `pvcs` Schedule's 72h TTL keeps at most 3 generations live.
+- **RTO/RPO** in [runbooks/local/velero-backups.md](../../../runbooks/local/velero-backups.md) are local cadences; re-derive them against the cloud store.
+- **Alerts** are O2 detectors (`## openobserve-sync`).
 
-- **Kernel-compat gate before any eBPF-probe workload**: beyla was removed locally — its eBPF probes panic the host kernel (7.2). Do not adopt beyla (or any new eBPF-probe workload) on a host without verifying kernel compatibility first — same constraint class as the cilium version pin. If the cloud ever re-adopts it, it also needs the privileged PSS + an `allow-beyla-ebpf`-shaped PolicyException (capabilities/host-namespace/host-path/privileged/run-as-non-root/seccomp) and `contextPropagation.enabled: false` (chart default `true` forces hostNetwork + hostPort on the metrics port).
-- **ExternalSecrets seeding into owner-ref'd credential Secrets must use `target.creationPolicy: Merge`** — precedent from the CR-managed S3 IAM era (the `S3Identity`/`S3Credentials`/`S3Policy`/`S3PolicyBinding` CRs ran under the seaweed operator, removed with seaweedfs, cmdshift/platform#171 — local S3 is the rustfs companion): the credentials controller owner-refs the credential Secrets first, so a seeding ExternalSecret must Merge rather than Create. Applies if the cloud ever runs CR-managed S3 IAM.
+## velero volume-policy
 
-## valuesFrom pattern (local rollout, issue cmdshift/platform#31)
+### Traps
 
-All local HelmReleases now ship values via configMapGenerator → `valuesFrom` (per-dir `kustomization.yaml`, per-entry `disableNameSuffixHash`, values in plain `<release>-values.yaml`). When refactoring `manifests/clusters/cloud/`, adopt the same layout — canonical why + conventions in `manifests/README.md` (Conventions → valuesFrom everywhere). `helm_verify` already resolves `valuesFrom` refs on both clusters.
+- **Never put `csi` in a `volumeTypes` skip rule**: it matches CSI-backed PVs too and skips every CSI PVC.
 
-## Raw metrics (the mimir + Alloy-CR shape — removed by the OpenObserve migration, cmdshift/platform#171; the cloud adopts O2 or an equivalent, see the Observability: OpenObserve section)
+### Facts
 
-Historical: the operator-CR metrics stacks (kps, the OTel-operator + target-allocator pair, the k8s-monitoring chart, a standalone alloy-operator reconciling `Alloy` CRs, then mimir + those Alloy CRs) were each removed in turn — the openobserve-collector agent DaemonSet + gateway Deployment replaced them (cmdshift/platform#171). Landmine classes that remain valid for any operator-generated collector:
+- **The cloud overlay ships its own `ConfigMap/volume-policy`** in `backups`: the base `pvcs` Schedule references `resourcePolicy: configmap/volume-policy` (same name, exactly one data key, `version: v1`).
+- **Rule order** (first match wins): the openobserve `pvcLabels` skip (if O2 keeps a PVC), the `emptyDir`/`ephemeral` skip, then a `snapshot` rule for the CSI classes (`storageClass: [<provider SC names>]` or `csi: {driver: <provider block driver>}`; verify the names on the cluster). A `snapshot` action overrides the base `snapshotVolumes: false` per volume.
+- **Prerequisites**: velero `--features=EnableCSI`, the external-snapshotter CRDs and controller, one VolumeSnapshotClass per driver labelled `velero.io/csi-volumesnapshot-class: "true"`, and a `snapshotMoveData` decision (data mover to object storage, or snapshots left in provider block storage: the off-site/RPO question).
+
+## talos-backup
+
+### Traps
+
+- **Re-generate the age keypair cloud-side**: the local private key lives in the local tfstate (`age_secret_key`, secrets module); never carry it over.
+- **The image tag must carry upstream `b9fd478`+** (path-style wiring): release tags through `v0.1.0-beta.3` PUT virtual-host style against custom endpoints. The local haproxy recursion that exposed it is companion-only; the tag rule stands anywhere.
+
+### Facts
+
+- **The CronJob shape carries over** (Talos `ServiceAccount` CR → snapshot → zstd → age → S3), with the ctrl-patch prereqs (`## talos`) re-decided against a real quorum. Snapshotting one member of a 3-node quorum is fine (the read is serialized through the leader); verify which node the `default/talos` Service routes to.
+- **S3 is TLS in the cloud**: minio-go then uses the system CA pool, so the platform root CA must reach the job container's trust store.
+- **Restore**: the local `talosctl bootstrap --recover-from` drill (full quorum loss, 24h-old artifact) is the template. The cloud needs its own quorum-safe runbook: `--recover-from` targets one member, learner promotion must be verified on a real 3-node quorum, and the container-mode wipe mechanics are local-only ([runbooks/local/etcd-backups.md](../../../runbooks/local/etcd-backups.md)).
+
+## quotas
+
+### Traps
+
+- **Re-audit and re-scope, never copy**: the local `ResourceQuota/compute` hard values are local-cluster numbers. The cloud namespace set differs (CI or ephemeral namespaces); re-derive from cloud evidence. Two `ResourceQuota/compute` objects folded into one namespace would both charge every pod: rename them.
+- **The surge clause covers all four faces** (requests/limits × CPU/memory): a rollout surge pod of the namespace's largest Deployment must fit every face's headroom. The strimzi `limits.cpu` wedge is the precedent ([datastores-config](../../bases/datastores-config/README.md) `## quotas`). A quota-exceeded ReplicaSet doesn't self-heal when the quota rises: annotate the stuck RS.
+- **ResourceQuota admission ignores kyverno PolicyExceptions**: an exception-exempt container with no resources is still denied by the quota, and only a LimitRange defaults it. Add a LimitRange per namespace in the cloud so bare containers get defaults under whatever admission runs there. Local precedent: `LimitRange/compute-defaults` in `observability`; mechanics in [runbooks/local/adding-a-workload.md](../../../runbooks/local/adding-a-workload.md).
+
+### Facts
+
+- **Starting evidence**: each `bases/<group>-config/README.md` `## quotas` (usage, VPA-shaped request sums, 7d P99s, surge fit). Trend-query mechanics (kubeletstats metric names, legacy names return empty): `prometheus_query --help`; CPU evidence is VPA targets plus the `cpu_audit` throttle check.
+
+## vpa
+
+### Facts
+
+- **Port as-is**, including the recommendation floors (2m CPU / 10MB) and the CRDs in the chart's `crds/` dir (`install.crds: Create` / `upgrade.crds: CreateReplace`).
+- **Every workload controller outside kube-system and flux-system carries an Off-mode VPA** (`<controller>.vertical-pod-autoscaler.yaml` in the group's `-config` dir): plain manifests, no chart coupling. A new workload gets a hand-written one ([autoscaling](../../bases/autoscaling/README.md) `## vertical-pod-autoscalers`).
+- **Calibration gap**: kube-system and flux-system are excluded by design, so the local evidence has no cilium, coredns, or metrics-server rows. Their cloud sizing needs its own evidence pass (VPA or audit).
+
+## cilium
+
+### Traps
+
+- **Values-only helm upgrades don't restart cilium-operator**: restart the deployment after any values change that gates an operator flag, or it keeps its old startup flags.
+- **No CNP `authentication.mode`** (SPIRE mutual auth): deprecated in 1.20, removed in 1.21 (cilium/cilium#47132).
+
+### Facts
+
+- **Chart**: the latest stable 1.20.x. The local 1.20.2 pin is the host kernel 7.2 floor (`FnSetRetval` crash, cilium/cilium#48016); cloud nodes on a normal kernel take the current stable release.
+- **`kubeProxyReplacement: true`** on both clusters (the Gateway API controller prerequisite); the Talos side is in `## talos`.
+- **`k8sServiceHost` / `k8sServicePort`**: KubePrism, ports as-is on Talos (`## talos`).
+- **Drop** `cgroup.autoMount.enabled: false` + `hostRoot` (the nodes are containers locally); use chart defaults.
+- **`gatewayAPI.hostNetwork`** on `k8s-role/work` nodes publishes LB ports on the docker host; the cloud runs non-hostNetwork Gateway listeners behind a cloud LB.
+- **`l2announcements`** only if the VMs share an L2 segment; otherwise the LB above.
+- **Encryption stays wireguard**. Cilium's mesh mTLS (only on a GA release, with cert-manager- or SPIRE-managed CA material and real rotation) or app-level mTLS is a separate cloud decision.
+- **Keep, validate under real traffic**: `ipam.mode: kubernetes`; re-audit sizing (tuned for idle test loads).
+
+## kyverno
+
+### Facts
+
+- **JSON logging**: the knob is `features.logging.format: json`. The local values nest it under `global:`, where the chart ignores it, so kyverno logs text ([policies](../../bases/policies/README.md) `## kyverno`). Set it under `features:` in the cloud values, deciding `reporting` and `admissionReports` per key (they gate the validate PolicyReports).
+- **Commented markers**: the `# hostNetwork: true # remove in the cloud` lines in `clusters/local/policies/kyverno-values.yaml` are commented out; controllers run on the pod network, so there is no cloud action.
+- **`policies` PSS labels** come from a local overlay patch (`clusters/local/namespaces/policies-pss-labels.patch.yaml`); the cloud inherits the label-free base namespace.
+- **The webhook namespace exclusion** (kube-system, kube-public, kube-node-lease, flux-system, policies) carries over with the values, and with it the kube-system PDB rule (`## pod-disruption-budgets`).
+
+## policies-config
+
+### Facts
+
+- **No blanket copy**: every PolicyException is scoped by namespace plus name prefix or label, and each needs its own keep/drop decision. The local overlay's `allow-hostpath-local-path-provisioner` and `allow-local-path-helper-pod` apply only if local-path stays.
+- **`require-graceful-termination`** (`terminationGracePeriodSeconds >= 5`) carries over unchanged. The 1s system agents' exceptions (cilium, cilium-envoy, hubble-relay, tetragon) need a decision: locally fast node shutdown is the recovery path on throwaway containers; on cloud nodes with real etcd/quorum roles, re-verify that a 1s agent grace still fits a node draining real workloads.
+
+## pod-disruption-budgets
+
+### Traps
+
+- **The GeneratingPolicy generates nothing in kube-system**: its fine-grained webhook inherits the kyverno `config.webhooks.namespaceSelector`, which excludes kube-system, on any cluster using that values shape. Multi-replica kube-system workloads need explicit PDB manifests ([policies-config](../../bases/policies-config/README.md) `## pod-disruption-budgets`).
+
+### Facts
+
+- **`auto-pod-disruption-budget-multi-replica` lands with the manifests**: every multi-replica Deployment/StatefulSet in flux-managed namespaces gets a PDB (maxUnavailable: 1), so cloud databases (cloudnative-pg et al.) need no per-workload PDB.
+- **Verify after the first multi-replica database**: `kubectl get pdb -A`. The generate path is event-driven on create/update; `evaluation.generateExisting` covers pre-existing workloads. Charts shipping their own PDB get `pdb.kyverno.io/skip: "true"`.
+
+## datastores
+
+### Facts
+
+- **Mirror the group and reuse the manifests as-is**: cloudnative-pg, valkey-operator, strimzi-kafka-operator, opensearch-operator; operators only, admission-clean, no local-only settings. opensearch-operator needs `dependsOn: certificates` (cert-manager webhook). Group traps: [datastores](../../bases/datastores/README.md).
+- **The strimzi source is OCI** (`oci://quay.io/strimzi-helm`, public, no secretRef; [sources](../../bases/sources/README.md)). CRDs install from the chart's `crds/` with `install.crds: Create` / `upgrade.crds: CreateReplace`.
+- **Single-purpose operators only**: one engine per operator; the rejected multi-engine operator is recorded in [runbooks/local/adopting-a-chart.md](../../../runbooks/local/adopting-a-chart.md).
+
+## security
+
+### Facts
+
+- **Hardening tools are single-purpose**: tetragon (runtime), trivy-operator (static), kube-bench (episodic CIS); no multi-purpose posture operator. The hardening settings (explicit non-root uid/gid, roFS, caps drop, SA-token off) stay in the manifests, and `## Hardening deviations` in [manifests/README.md](../../README.md) is the baseline they audit against.
+
+## tetragon
+
+### Traps
+
+- **`mount-tracefs` is a Talos-in-Docker workaround** (container-mode machined skips the pseudo-fs submounts): real Talos mounts tracefs, and the patch's fstype guard (`stat -f -c %t` = `74726163`) makes it a no-op. Remove-in-the-cloud candidate ([security](../../bases/security/README.md) `## tetragon`).
+- **`disable-kprobe-multi`** is host-kernel-specific (kernel 7.2 rejects kprobe_multi attach for Override on `security_kernel_module_request`): drop it unless the cloud kernel shows the same attach failure (`## tetragon kernel` in the security README).
+
+### Facts
+
+- **Carries over**: chart from the `cilium` HelmRepository, the release values, the PSS-`privileged` `security` namespace, and `allow-tetragon-security-contexts` (namespace + `tetragon` prefix; the agent is privileged with hostPaths `/proc`, `/sys/fs/bpf`, `/sys/kernel/tracing` by design).
+- **gRPC stays on node loopback** (`tetragon.grpc.address: localhost:54321`, reached by `kubectl port-forward`). Remote gRPC needs `tetragon.grpc.tls` (cert-manager or cronJob methods, client-cert enforcement); never plain TCP on a node IP.
+- **LSM hooks**: the local linuxkit kernel lacks `bpf_lsm_*` BTF symbols; a cloud Talos kernel likely has working BPF-LSM (`kallsyms | grep bpf_lsm_`), which allows `lsmhooks:` policies. The kprobe-based policies apply unchanged.
+
+## tetragon policies
+
+### Traps
+
+- **Option shapes**: `policy-mode` takes `enforce`/`monitor` (`enforcement`/`monitor_only` load_error on every agent); `spec.options` is a list of `{name, value}`, not a map. Mode changes are manifest edits, never `tetra tp set-mode`.
+- **Every policy carries a `podSelector`**: with `enable-policy-filter: true`, a policy without one never reaches the export sink.
+- **Kernel-modules split**: Override(EACCES) on benign module auto-load requests (every Go runtime probes missing modules on its first `socket()`, so Sigkill would kill arbitrary controllers). Talos denies `CAP_SYS_MODULE` to containers at runc create locally; re-verify on cloud nodes. If real module loads are reachable from pods, the Sigkill path is live-fire and the 1-day kill-alert watch per flip is mandatory.
+- **`arg type: file` on `security_bprm_check` is a silent no-op** on any chart version: use `linux_binprm` and grep agent logs for `validation warning` after any new kprobe policy.
+
+### Facts
+
+- **Stage-1 observe policies** (`security-config/*.tracing-policy.yaml`, `monitor_only`) carry over as-is. Stage enforcement per namespace (`TracingPolicyNamespaced`) and watch for breakage before a cluster-wide `TracingPolicy`.
+- **Exec deny-list remap**: scoping is per-policy `podSelector` over pod labels (the 1.7.1 CRD has no `Kube` namespace matcher; upstream `matchWorkloads` with `k8s:io.kubernetes.pod.namespace` is the cleaner shape after a bump). Match the cloud's actual release labels and re-verify `security_bprm_check` in the node kallsyms.
+
+## tetragon events
+
+### Traps
+
+- **`tetragon_kill_events_total` does not exist**: `tetragon_enforcement_kill` reads `increase(tetragon_policy_events_total{policy=~'kernel-modules|exec-deny-list-.*|sensitive-host-paths'}[10m]) > 0` with no sustained window. On a chart bump past 1.7.1, move it to `tetragon_tracingpolicy_selector_actions_total`.
+- **bprm_check enforcement events are pod-less** (attributed to the runc fork, namespace `""`), so the exporter denylist drops them from log sinks. The event surfaces are `tetra getevents -o json` (compact renders `❓ syscall <node> runc security_bprm_check`) and the metric.
+
+### Facts
+
+- **Log delivery**: `export-stdout` events land in the collector → O2 log pipeline; verify ingestion on day one (`## openobserve`).
+
+## kube-bench
+
+### Facts
+
+- **Carry over the episodic shape**: `bench` scaffolds a one-shot Job (privileged PSS namespace + scoped PolicyException, deleted after). Pin the benchmark explicitly: kube-bench releases lag Kubernetes; check its `docs/platforms.md` on every bump. Method and triage ledger: [security](../../bases/security/README.md) `## kube-bench`.
+- **Simpler on real nodes**: systemd unit paths, `/var/lib/etcd`, and full `/etc/kubernetes/pki` exist, so the local layout false-FAILs largely disappear. The authorization-config file form is Talos defaulting; re-verify it.
+- **Real findings to track**: `--service-account-extend-token-expiration`, the scheduler/controller-manager bind addresses (`## talos`), `--kubelet-certificate-authority`.
+
+## api-audit-log
+
+### Facts
+
+- **The 9-rule policy** (`cluster/local/nodes/files/audit-policy.yaml`) is the literal Kubernetes Policy body: on Talos 1.14 it moves verbatim into `KubeAuditPolicyConfig.configuration`; on 1.13-style inline config it stays under `cluster.apiServer.auditPolicy` (`templatefile` + `indent`).
+- **Rotation**: `cluster.apiServer.auditLog` is not a 1.13 field; rotation uses the hardcoded apiserver defaults (`--audit-log-maxage=30`, maxBackup 10, maxSize 100), so nothing is set until 1.14.
+- **Collection carries over**: the openobserve-collector agent's filelog path (ctrl toleration, `DAC_READ_SEARCH` on the 0700 audit dir) and the policy's `level: None` rules for machine heartbeats.
+
+## openobserve
+
+### Facts
+
+- **S3**: local is plain-HTTP rustfs `http://s3.cloud.test` (region `local`, path-style); cloud `ZO_S3_*` needs the real TLS endpoint and region.
+- **SMTP**: alert delivery is O2's built-in SMTP; `ZO_SMTP_*` (extraEnv) points at a real relay, with `ZO_SMTP_ENCRYPTION` likely `starttls` (or TLS on 465) instead of the local plain `""` on :25. `ZO_SKIP_SSRF_CHECKS` stays unset unless a destination points in-cluster.
+- **Credentials**: the collectors inject `O2_AUTH_BASIC` from `secret/openobserve-credentials` and expand `${env:O2_AUTH_BASIC}` at startup. The cloud payload carries the key derived from the same email + password, never hand-encoded. A credential change needs a collector rollout restart; a stale secret silently 401s every export ([observability](../../bases/observability/README.md) `## openobserve-credentials`).
+- **Graceful replacement only**: the `/tmp` emptyDir keeps normal pod churn safe; never force-delete or live-patch the pod (SQLite WAL corruption, upstream openobserve/openobserve#14590).
+- **Retention 10d** is a local choice; re-decide it.
+- **JSON at the source wherever a knob exists** (velero `configuration.logFormat`, metrics-server `--logging-format=json`, kyverno `features.logging.format` per `## kyverno`); knob-less components (cilium, cert-manager, local-path) are normalized by the collector pipeline, and lines stay app-native.
+- **Verify log delivery from day one**: check O2 stream ingestion (`k8s_logs`, `k8s_audit`, `k8s_events`) after the first collector rollout.
+- **Traces** land on the gateway collector's OTLP receivers. Architecture, chart traps, and sizing: the observability README (`## openobserve*`, `## openobserve-collector*`).
+
+## openobserve-sync
+
+### Traps
+
+- **`POST /api/{org}/<stream>/_json` is logs-only**: metrics streams seed via `POST /api/{org}/ingest/metrics/_json`, or a phantom logs stream breaks alert creation.
+
+### Facts
+
+- **The Job is the cloud's template** (`bases/observability-config/openobserve-sync/`): destination, stream, dashboard, and alert JSONs. Alerts live inside O2 and mail via O2 SMTP; there are no notification Provider/Alert objects. Its image needs a real registry (`## registry`).
+- **Velero detectors**: partial-failure counter, last-success staleness with an absence arm (`velero_backup_stale`: `… or absent_over_time(…{schedule="pvcs"}[26h])`, so a never-fully-succeeded schedule alerts), repo maintenance, deletion failure, BSL unavailable. Semantics: [observability-config](../../bases/observability-config/README.md) `## openobserve-sync alerts`.
+- **SLO burn alerts**: the cilium datapath fast/slow burn detectors (multiwindow pairs) sync from the same template. PromQL recording rules, if the cloud adds any, are named `slo:<service>:<sli>:rate<window>` (underscores, not `-`) and route on an `slo: "true"` label.
+
+## openobserve-collector
+
+### Traps
+
+These hold for any operator-generated collector the cloud might run instead:
 
 - An operator that auto-creates a CR's ClusterRole collides with a hand-written same-named one.
-- A schema-less CRD (`x-kubernetes-preserve-unknown-fields`, the removed Alloy CRD was the case in point) passes `cr_validate` with invented fields that the operator silently drops — verify the rendered workload (`kubectl get sts -o jsonpath='{.spec.template.metadata.labels}'`).
-- Multi-replica families scrape via the **endpoints role** (`__meta_kubernetes_endpoint_port_name`, not the service-role label).
-- A config-CM edit does not restart collector pods (rollout restart to apply); keep-rules that select on release-name instance labels make release names load-bearing.
-- Don't split metrics across two collectors "for symmetry" — the local two-collector split duplicated 16 scrape families and masked a wedged collector for ~45m while `up` stayed green (cmdshift/platform#155).
-- The `healthCheckExprs` ready-condition gating pattern remains the standard for operator-managed CRs (precedent from the removed thanos-operator era).
+- A schema-less CRD (`x-kubernetes-preserve-unknown-fields`) passes `cr_validate` with invented fields the operator silently drops: verify the rendered workload (`kubectl get sts -o jsonpath='{.spec.template.metadata.labels}'`).
+- Multi-replica families scrape via the **endpoints role** (`__meta_kubernetes_endpoint_port_name`), not the service-role label.
+- A config-CM edit doesn't restart collector pods (rollout restart); keep-rules selecting on release-name instance labels make release names load-bearing.
+- Don't split metrics across two collectors for symmetry: a local split duplicated 16 scrape families and masked a wedged collector for ~45m while `up` stayed green.
+- Gate operator-managed CRs with `healthCheckExprs` ready conditions.
 
-## datastores group (local, cmdshift/platform#49)
+## access
 
-Local gained a `datastores/` group — cloudnative-pg, valkey-operator, strimzi-kafka-operator (Kafka operator, cmdshift/platform#166; replaced the emqx-operator MQTT operator, which had replaced the NATS + NACK queue stack, cmdshift/platform#64, which had replaced the rabbitmq operators, cmdshift/platform#52). Nothing instantiated yet; no local-only settings inside (all admission-clean installs) — mirror the group when refactoring `manifests/clusters/cloud/`, same channels, and reuse the manifests as-is (the strimzi install is the valkey CRD pattern: chart CRDs in `crds/` + the HelmRelease `install.crds: Create` / `upgrade.crds: CreateReplace` policies — no child kustomization, no lockstep tag). The strimzi source is an **OCI** HelmRepository (`oci://quay.io/strimzi-helm`, public, no secretRef) — see [manifests/bases/sources/README.md](../../bases/sources/README.md). KubeBlocks was tried and rejected there (multi-engine operator, not single-purpose — don't resurrect it in the cloud); full rationale in `manifests/bases/datastores/README.md`.
+### Facts
 
-## Bootstrap module (when added)
-
-Replicate the local bootstrap's readiness gate (cmdshift/platform#72): a `data "http"` poll of the kube API endpoint (CA-pinned) gating the first kubernetes/helm resources, so apply blocks in plan until the API serves instead of relying on a manual wait-and-re-run after node provisioning.
-
-## Image pulls: caching-registry mechanics are local-only (cmdshift/platform#62)
-
-The pull-through caching registry (angos at `registry.cloud.test`, wildcard containerd mirror in the node machine config) is Talos-in-Docker local-only — cloud nodes pull direct from upstreams: no angos companion, no machine-config mirror. The wildcard's strictness (any registry outside the angos upstream map hard-fails at pull, `skipFallback: true`) therefore does not apply in the cloud; mechanics in `runbooks/local/cluster-rebuild.md`.
-
-**Redirect-façade image hosts** (cmdshift/platform#171): locally, `o2cr.ai` is a 302 façade to `public.ecr.aws/zinclabs/openobserve` and angos can't follow cross-registry redirects on cache-miss — the local values point at the real home. Cloud nodes pull direct and docker follows the redirect, so the façade host works there — but prefer the real home anyway (one less hop, and the local/cluster manifests stay identical). **Angos push is local-only and died with the images module** (cmdshift/platform#209 removed it; RESTORED since — it builds + pushes `platform/openobserve-sync` through the LB with the restored `platform` Basic identity, argon2 params pinned; the registry-era history: cmdshift/platform#206): the cloud has no angos, so locally-built images need a real registry (ECR/GHCR) there.
-
-## Observability: OpenObserve (local: `manifests/bases/observability/`, cmdshift/platform#171)
-
-The LGTM stack (mimir/loki/tempo/grafana) and the seaweedfs `objects/` group that served it were replaced by OpenObserve — architecture, chart landmines (config-CM key allowlist, SMTP-via-extraEnv, retention default), sizing evidence, and the collector RBAC/opt-in-metrics traps: [manifests/bases/observability/README.md](../../bases/observability/README.md). Cloud deltas:
-
-- **S3 endpoint differs**: local points at plain-HTTP rustfs `http://s3.cloud.test` (region `local`, path-style); cloud `ZO_S3_*` values need the real TLS endpoint + region. Alert delivery is O2 built-in SMTP (no alertmanager since cmdshift/platform#182): the `ZO_SMTP_*` extraEnv must point at a **real relay** there — `ZO_SMTP_ENCRYPTION` likely `starttls` (or TLS on 465) instead of the local plain-`""`/25 mode. `ZO_SKIP_SSRF_CHECKS` is removed locally (no in-cluster webhook destinations remain) — re-decide only if a cloud destination ever points in-cluster.
-- **The collector Basic-auth header is secret-driven** (cmdshift/platform#209 — replaced the old inlined-base64 header): `extraEnvs` injects `O2_AUTH_BASIC` from `secret/openobserve-credentials`, the otlphttp exporters expand `${env:O2_AUTH_BASIC}` at startup. Port the derived key to the cloud secrets-server's `openobserve-credentials` payload (computed from the same email+password, never hand-encoded) — a credential change then needs only a collector rollout restart; a stale secret silently 401s every O2 export (cmdshift/platform#182).
-- **The SQLite-on-local-path corruption story** — ungraceful pod replacement killed SQLite mid-write and every restart replayed the dirty WAL (upstream openobserve/openobserve#14590); the root cause was the missing `/tmp` emptyDir (fixed locally in cmdshift/platform#209), so the old mandatory PVC-delete pod-churn procedure is retired — normal pod churn is safe as long as replacement stays graceful. The no-force-delete / no-live-patch rule stands everywhere openobserve lands (observability README).
-- **The o2-sync Job was REMOVED locally and replaced by the `openobserve-sync` Job** (restored, cmdshift/platform#206 — `observability-config/openobserve-sync/`: the Job + restored destination/stream/dashboard/alert JSONs are the template for the cloud's own sync story; alerts are NOT in the notification Provider/Alert shape — they live inside O2, delivered via O2 SMTP). Its stream-seeding split matters wherever a syncer is (re)built: `POST /api/{org}/<stream>/_json` is **logs-only** — metrics streams seed via `POST /api/{org}/ingest/metrics/_json` (phantom-logs-stream trap, cmdshift/platform#182). Retention 10d is a local choice — re-decide cloud-side.
-- **registry_map is not used on cloud** (no angos); the o2cr.ai façade note above is the only image-host consideration.
-
-## Companion haproxy TLS (local: `cluster/local/load/` + `cluster/local/certs/`, cmdshift/platform#130, cmdshift/platform#192)
-
-The `*.cloud.test` TLS termination (:443, wildcard leaf signed by the terraform-managed platform intermediate — the `cluster/local/certs/` module generates intermediate + leaf via the hashicorp/tls provider, only the root CA is host-provisioned with `step`) is **Talos-in-Docker local-only** — there is no companion haproxy in the cloud. The cloud cluster's ingress/auth endpoints follow the cloud-side pattern (real LB / Gateway-API ingress), not this companion haproxy; nothing to port.
-
-## OIDC identity provider (local: `cluster/local/auth/`, cmdshift/platform#131)
-
-The rauthy companion (`auth.cloud.test`, cmdshift/platform#154 — replaced keycloak) and the kube-apiserver OIDC wiring are **Talos-in-Docker local-only** — the local companion module (`cluster/local/auth/`), the machine-config patches (`cluster.apiServer.extraArgs` OIDC flags, the planted `/var/etc/oidc/ca.crt` + `extraVolumes` in the ctrl patch), and the `.temp/kubeconfig-oidc` kubelogin kubeconfig all ride the local docker topology. The cloud cluster **resolves its own IdP in-cluster** (a real deployment, not a companion); run the apiserver OIDC flags against that issuer's URLs and CA instead of porting the local patch set. No `# remove in the cloud` manifest marker applies — the companion is terraform/docker, not flux-managed. The RBAC bindings keyed on the OIDC `groups` claim (`platform-admin` → `cluster-admin`, `platform-view` → `view` in `default`) live in the flux-managed `manifests/bases/access/` group and **carry over unchanged** — only the issuer behind the claim differs (resolved in cmdshift/platform#91).
-
-- **kyverno `global.image.registry: ghcr.io`** (override of the chart's reg.kyverno.io default; rationale in `bases/policies-config/README.md`): harmless in the cloud — a registry override works the same without the cache, and ghcr is the real upstream behind reg.kyverno.io anyway.
-- **vpa** (the local `autoscaling` group — its own early group because nearly every group renders VPAs; the cloud tree needs the same ordering, `dependency_audit` checks it): port as-is, including the lowered VPA recommendation floors (2m CPU / 10Mi) — nothing in the sizing stack depends on the local cluster shape. The VPA CRDs ship in the chart's `crds/` dir (`install.crds: Create` / `upgrade.crds: CreateReplace`), so no separate CRD handling either. goldilocks was removed — new workloads get a hand-written Off-mode VPA in the group manifest (autoscaling README). **Full coverage locally** (cmdshift/platform#186): every workload controller outside kube-system/flux-system carries an Off-mode VPA (`<controller>.vertical-pod-autoscaler.yaml` in the group's `-config` dir) — port them as-is, they're plain manifests with no chart coupling. kube-system/flux-system are excluded by design, so the local table has **no cilium/coredns/metrics-server rows** — that's the calibration gap: their sizing needs its own evidence pass (VPA or audit) when the cloud cluster stands up. Group decisions: `manifests/bases/autoscaling/README.md`.
-
-## Etcd snapshots: talos-backup (local: `manifests/bases/backups/`, cmdshift/platform#94)
-
-The talos-backup CronJob shape (Talos `ServiceAccount` CR → snapshot → zstd → age → S3) **carries over**, with cloud deltas:
-
-- **The machine-config prereqs must be re-decided against a real quorum**: `kubernetesTalosAPIAccess.allowedRoles: [os:etcd:backup]` + `allowedKubernetesNamespaces: [backups]` live in the cloud ctrl patches (the local template is `nodes/templates/ctrl.tftpl.yaml`, now also `backups`-only — the namespace list gates Talos API access, not image pulls, since Talos 1.13; cmdshift/platform#234). Snapshotting from one member of a 3-node quorum is fine (the read is serialized through the leader), but verify which node the `default/talos` Service routes to.
-- **The age keypair must be re-generated cloud-side** — the private key lives in the local tfstate (terraform `age_secret_key`, secrets module); never carry it over. Cloud should generate its own keypair in its own state.
-- **S3 endpoint/TLS**: the local job runs plain-HTTP `s3.cloud.test` (companion haproxy, `:80` baseline). Cloud S3 is TLS — minio-go then uses the system CA pool, so the platform root CA must reach the job container's trust store (a mounted secret, not the `:80` dodge).
-- The restore path is **drilled locally** (cmdshift/platform#94 phase 2: `talosctl bootstrap --recover-from` after full quorum loss, 24h-old artifact, ~6-7m to members rejoined). The cloud version needs its own quorum-safe runbook derived from that procedure (`bootstrap --recover-from` targets ONE member; verify learner-promotion behavior on a real 3-node quorum; the container-mode wipe mechanics in the local runbook are local-only). RTO/RPO targets recorded in `runbooks/local/velero-backups.md` are local cadences — re-derive cloud-side. See `runbooks/local/etcd-backups.md`.
-- The **shared-bucket prefix rule applies cloud-side too** (`objectStorage.prefix: velero` on the BSL, `S3_PREFIX` on the CronJob): velero's BSL validation rejects foreign top-level dirs regardless of store.
-- The virtual-host/path-style haproxy recursion landmine is local-companion-only (no companion haproxy in the cloud), but the **image tag rule stands anywhere**: use a tag carrying upstream `b9fd478`+ (path-style wiring); release tags through `v0.1.0-beta.3` PUT virtual-host style against custom endpoints.
+- **Keep non-admin services off the admin domain**: use a dedicated `admin.<domain>` zone with its own Gateway listener and a nested-wildcard cert; host-scoped cookies contain the proxy credential only if no third-party host shares the domain ([access](../../bases/access/README.md) `## oauth2-proxy`).
+- **Revisit cookie lifetime**: the oauth2-proxy default is 168h with refresh disabled; consider a shorter `cookie_expire`.
+- **Issuer**: `oidc_issuer_url` points at the cloud IdP (`## auth`), keeping its trailing slash if the IdP is Rauthy. Rotate the cookie secret on any IdP change (stale sessions survive an issuer swap).

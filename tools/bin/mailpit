@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
-# Mailpit (where alert emails land): newest subjects, a subject search across
-# ALL messages, or a full body.
+# Mailpit (where alert emails land: O2 → SMTP → http://mail.cloud.test):
+# newest subjects, a subject search across ALL messages, or a full body.
 #   mailpit [limit]              # "<id>  <subject>" of the newest messages, default 10
 #   mailpit -q <subject> [limit] # "<created> <id> <subject>" of messages whose subject
 #                                # contains <subject>, ALL messages, newest first, default 20
 #   mailpit -s <subject>         # newest message whose subject contains <subject> → id + body
 #   mailpit -b <id>              # body (text if present, else HTML), CR stripped
-# Subject matching is mailpit's search (case-insensitive substring).
+# Subject matching is mailpit's search API (/api/v1/search?query=subject:"…",
+# case-insensitive substring, newest first) across all messages. -q timestamps
+# serve fire-latency measurements; -s/-b serve alert-link verification
+# (listing alone can't show whether annotations rendered as links).
+# Bodies are CRLF: -b pipes through `tr -d '\r'`, so plain patterns like
+# `grep -E 'value: 0( |$)'` work. Raw API reads (curl .../api/v1/message/<id>)
+# still need `[[:space:]]|$` or `tr -d '\r'`.
 # Exit 0 = fetched, 1 = not found / no match, 2 = usage error,
-# 3 = mailpit API unreachable or answered non-JSON.
+# 3 = mailpit API unreachable or answered non-JSON (the companion is down).
 
 set -euo pipefail
 

@@ -1,8 +1,24 @@
 # datastores-config
 
-Local-config overlay for the [datastores](../datastores/README.md) group: the namespace ResourceQuota (sized to the namespace audit with rollout-surge headroom — cmdshift/platform#93, re-sized for the cmdshift/platform#219 request alignment).
+Config for the [datastores](../datastores/README.md) group: the namespace ResourceQuota and the operators' Off-mode VPAs.
 
-## ResourceQuota
+## datastores-config
 
-`ResourceQuota/compute` (namespace `datastores`): the rollout-overlap clause is checked against **all four quota faces, not just memory** — the cmdshift/platform#186 re-audit found the strimzi wedge still latent on `limits.cpu` after the cmdshift/platform#186 memory repair: operator limits sum 3500m (cnpg 1000 + opensearch 1000 + strimzi 1000 + valkey 500) plus a strimzi surge pod's 1000m exceeded the old 4 cap, so `limits.cpu: 5`. The cmdshift/platform#219 request alignment raised strimzi to 320Mi req / 480Mi limit (limits.cpu untouched): requests side 584Mi + 320Mi surge = 904Mi → `requests.memory: 1000Mi`; limits side 876Mi + 480Mi surge = 1356Mi → `limits.memory: 1400Mi` (headroom style per the cmdshift/platform#186 sizing). A quota-exceeded ReplicaSet does not self-heal when the quota is raised — annotate the stuck RS (cmdshift/platform#155). Quota gets re-checked when the first Kafka CR lands (brokers + entity operator + PVCs).
+### Facts
 
+- **VPAs**: `cloudnative-pg`, `valkey-operator`, `strimzi-cluster-operator`, `opensearch-operator`, all Off mode ([autoscaling](../autoscaling/README.md)).
+- **No `healthCheckExprs` yet**: the first datastore CR adds them.
+
+## quotas
+
+### Traps
+
+- **Check the rollout-surge clause on all four quota faces**, not just memory: a surge pod of the largest Deployment must fit requests and limits, CPU and memory. `limits.cpu` alone wedged a strimzi rollout: the operator limits sum 3500m (cnpg 1000 + opensearch 1000 + strimzi 1000 + valkey 500), and a strimzi surge pod's 1000m exceeded a 4-CPU cap, hence `limits.cpu: 5`.
+- **A quota-exceeded ReplicaSet does not self-heal when the quota is raised**: annotate the stuck RS to requeue it.
+
+### Sizing
+
+- **`ResourceQuota/compute`**: requests 100m/1000Mi, limits 5/1400Mi, 8 pods.
+- **Memory faces** (from the values): requests 512Mi (cnpg 96 + opensearch 61 + strimzi 320 + valkey 35) + a 320Mi strimzi surge = 832Mi ≤ 1000Mi; limits 769Mi (144 + 92 + 480 + 53) + a 480Mi surge = 1249Mi ≤ 1400Mi.
+- **CPU face**: limits 3500m + a 1000m strimzi surge = 4500m ≤ 5.
+- Re-check every face when the first Kafka CR lands (brokers + entity operator + PVCs).

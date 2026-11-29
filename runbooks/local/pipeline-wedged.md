@@ -8,7 +8,7 @@ The chain: local file → sync container (full re-mirror every 5s) → `flux` bu
 
 ### 1. Sync container
 
-The container no longer watches for changes — it re-mirrors the whole tree (`rc mirror --overwrite --remove`) every 5s (the inotify watcher was replaced after the historical macOS bind mounts dropped events — deletes and edits alike — so a poll that self-heals every pass took its place, cmdshift/platform#55). A stale bucket therefore can't come from a dropped event: either the container isn't running or rustfs is unreachable.
+The container re-mirrors the whole tree (`rc mirror --overwrite --remove`) every 5s — a poll that self-heals every pass, so a stale bucket can't come from a dropped event: either the container isn't running or rustfs is unreachable.
 
 ```
 docker ps                              # is sync-cloud-test even up?
@@ -49,7 +49,7 @@ If the root Kustomization or Bucket **spec itself** is broken (bad path, sourceR
 kubectl -n flux-system edit kustomization local    # or: edit bucket main
 ```
 
-These are normally managed by the `flux-config` kustomization; a manual edit sticks until git converges, so fix the manifest too. See also [reconciliation-stuck.md](reconciliation-stuck.md) for kustomization-level failures.
+These are normally managed by the `flux-config` kustomization; a manual edit sticks until git converges, so fix the manifest too. **Agents can't run this edit**: opencode.jsonc denies `kubectl edit` — the live spec edit is a human step; the agent fixes the manifest and hands the live edit over. See also [reconciliation-stuck.md](reconciliation-stuck.md) for kustomization-level failures.
 
 ## NEVER delete these
 
@@ -60,7 +60,7 @@ These are normally managed by the `flux-config` kustomization; a manual edit sti
 ## Safety nets in place
 
 - root `deletionPolicy: Orphan` (an accidental delete orphans instead of destroying the tree)
-- `ContainerOOMKilled` alert watches the controllers
+- `pod_oom_killed` detector watches the controllers
 - the terraform bootstrap can always re-create the Bucket + root from scratch on a fresh cluster
 
 ---
