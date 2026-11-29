@@ -9,6 +9,7 @@ spec:
   dependsOn:
     - name: namespaces
     - name: sources
+    - name: security-config
   sourceRef:
     kind: Bucket
     name: main

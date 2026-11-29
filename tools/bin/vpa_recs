@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # VPA recommendations vs current requests — the EVIDENCE side of sizing.
 # Companion to memory_audit/cpu_audit (the usage side): Off-mode VPAs
-# (hand-maintained per workload, see manifests/bases/observability/README.md)
+# (hand-maintained per workload, see manifests/bases/autoscaling/README.md)
 # feed the VPA recommender,
 # which fills status.recommendation from metrics-server history. A
 # recommendation is a

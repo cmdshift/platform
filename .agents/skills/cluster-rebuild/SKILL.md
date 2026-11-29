@@ -31,12 +31,15 @@ just bootstrap apply    # cilium + flux helm releases + the Bucket/root hooks
 Expect **~10 minutes**, progressing through the dependency chain in order:
 
 ```
-sources → crds → namespaces → certificates → certificates-config
+sources → crds → namespaces → security (tetragon) → autoscaling (vpa) → security-config
+→ secrets → certificates → certificates-config
 → networking (cilium: the long pole; encryption = wireguard, cmdshift/platform#41)
 → flux → flux-config (adopts the Bucket + root) → policies
-→ storage → observability → observability-config
-→ backups → security → security-config
+→ storage → datastores → access → observability → observability-config
+→ backups → scanning
 ```
+
+Every pod-running group waits on `security-config` (`dependency_audit` enforces it) — a stall in the first line holds the whole tree.
 
 Watch with `flux_wait` (interactive cap ~15), or `flux_wait -c` for an instant no-reconcile verdict.
 
@@ -47,7 +50,7 @@ Watch with `flux_wait` (interactive cap ~15), or `flux_wait -c` for an instant n
 | Kustomizations | `flux_wait -c` | exit 0, all Ready |
 | HelmReleases | `kubectl get helmreleases -A` | all True; per-release: `helm_wait -c <ns> <name>` |
 | Tetragon policies | `tetra --server-address localhost:54321 tracingpolicy list` (after `kubectl -n security port-forward ds/tetragon 54321:54321`) | deny-list policies enabled + enforce; FILTERID non-zero for privileges-raise + sensitive-host-paths |
-| **Tetragon enforcement live** | `tetragon_probe exec-deny-list-flux-system` | **exit 137 + NENFORCE +1** — **MANDATORY**: containers started during the bootstrap window are invisible to pod-scoped policies until their next container restart (security/README.md). If it reads 0, roll-restart the deny-list workloads (flux controllers one at a time) and re-probe |
+| **Tetragon enforcement live** | `tetragon_probe exec-deny-list-flux-system` | **exit 137 + NENFORCE +1** — **MANDATORY**: proves the policy loaded and kills (fresh pod). Bootstrap-window invisibility is prevented by the `security-config` gate; if it reads 0, roll-restart the deny-list workloads (flux controllers one at a time) and re-probe. Existing-pod visibility: security/README.md |
 | Policy load failures | `prometheus_query 'tetragon_tracingpolicy_loaded{state=~"error\|load_error"} > 0'` | empty (the gauge exports zero-valued states too — filter with `> 0`); O2-backed since the store decision (cmdshift/platform#186) — if O2 is down, verify via `tetra tracingpolicy list` states instead |
 | flux-config adoption | `kubectl -n flux-system get kustomization local -o json --show-managed-fields` | `kustomize-controller` owns the spec |
 | Velero BSL | `kubectl -n backups get bsl default` | `Available` |

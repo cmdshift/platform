@@ -1,6 +1,6 @@
 # observability
 
-OpenObserve is the observability stack (cmdshift/platform#171 — replaces the LGTM stack: mimir/loki/tempo/grafana + seaweedfs, which existed only to serve them; the `objects/` group went with it). The group keeps: **openobserve** (`openobserve-standalone` chart 1.0.1 — single node, SQLite metadata on local-path PVC, parquet data in rustfs S3), **two collector HelmReleases** from the plain `otel/opentelemetry-collector` chart 0.183.2 (agent DaemonSet + gateway Deployment — see below why two), and the sizing stack (metrics-server, vpa — both install into kube-system but their HelmReleases/values live here by domain). kube-state-metrics remains a standalone release (the agent collector's `clusterMetrics` preset bundles its own ksm; the gateway scrapes the standalone one). Alertmanager was removed (cmdshift/platform#182) — O2 native alerts deliver via O2's built-in SMTP directly to the mailpit companion.
+OpenObserve is the observability stack (cmdshift/platform#171 — replaces the LGTM stack: mimir/loki/tempo/grafana + seaweedfs, which existed only to serve them; the `objects/` group went with it). The group keeps: **openobserve** (`openobserve-standalone` chart 1.0.1 — single node, SQLite metadata on local-path PVC, parquet data in rustfs S3), **two collector HelmReleases** from the plain `otel/opentelemetry-collector` chart 0.183.2 (agent DaemonSet + gateway Deployment — see below why two), and metrics-server (the usage side of the sizing stack — installs into kube-system but its HelmRelease/values live here by domain; the vpa recommender is its own early [autoscaling](../autoscaling/README.md) group because nearly every group renders VPAs). kube-state-metrics remains a standalone release (the agent collector's `clusterMetrics` preset bundles its own ksm; the gateway scrapes the standalone one). Alertmanager was removed (cmdshift/platform#182) — O2 native alerts deliver via O2's built-in SMTP directly to the mailpit companion.
 
 Grafana is removed — O2's built-in UI serves dashboards, gated by the `openobserve-auth-proxy` cookie-gate ([access/README.md](../access/README.md)). Dashboards, alert destinations, stream manifests, and alerts are GitOps-synced again by the **`openobserve-sync` Job** (`observability-config/openobserve-sync/`, restored — [openobserve-sync](#openobserve-sync-restored-cmdshiftplatform206)).
 
@@ -83,17 +83,14 @@ thin detectors (stream+threshold) ───────────────�
 | `otlphttp/openobserve_events` exporter + `logs/events` pipeline | dedicated `k8s_events` stream (clean filter surface, same pattern as `k8s_audit`); `${env:O2_AUTH_BASIC}` header like every other exporter | cmdshift/platform#218 |
 | `clusterRole.rules` + `apiGroups: [events.k8s.io] / resources: [events] / verbs: [get, list, watch]` | the events watch 403s at connect without it; the chart's `clusterRole.rules` appends to the preset rules — add, don't replace | cmdshift/platform#218 |
 
-### metrics-server / kube-state-metrics / vpa (values decision tables)
+### metrics-server / kube-state-metrics (values decision tables)
 
 | value | why | ref |
 |---|---|---|
 | metrics-server `--logging-format=json` | JSON logging: platform convention (pre-OpenObserve ref removed) | cmdshift/platform#171 |
 | metrics-server `runAsGroup: 1000` | explicit container-level uid+gid (chart SC is container-level; runAsNonRoot alone isn't enough) | NSA baseline |
 | kube-state-metrics container uid/gid 65534 | explicit non-root uid/gid (image declares USER "nobody"); request 48Mi = 7d P99 35Mi x 1.2 = 42Mi, VPA 47Mi (realigned cmdshift/platform#219 — supersedes the 12h-era median 69Mi/max 79Mi evidence); limit 144Mi stays — series-growth headroom (the 12h-era max was already above 1.5x of the new request) | NSA baseline, cmdshift/platform#219 |
-| vpa `updater`/`admissionController` disabled | recommendation mode only — VPA never mutates pods or injects webhooks, so manifests stay authoritative and recommendations are pure evidence | cmdshift/platform#62 |
-| vpa recommender floors 2m CPU / 10MB | chart defaults clamp recommendations UP to 15m CPU / 100Mi — lowered so this cluster's small pods get honest numbers; recommender 48Mi request (12h max 37Mi — old 128Mi was 3.4× peak), 200m limit (16% of CFS periods throttled — bursty recommend loops) | cmdshift/platform#62 |
-| vpa `install.crds: Create` / `upgrade.crds: CreateReplace` | the CRDs ship in the chart's `crds/` dir — install-only, never in the release secret (1MB cap) | cmdshift/platform#62 |
-| metrics-server/vpa HelmReleases live in the observability group, values CMs in kube-system | both install into kube-system (cluster plumbing); grouped by domain, not namespace | — |
+| metrics-server HelmRelease lives in the observability group, values CM in kube-system | installs into kube-system (cluster plumbing); grouped by domain, not namespace. Not moved to `autoscaling` with vpa: its kubelet TLS scrape needs the `certificates` group's CSR approver ([autoscaling README](../autoscaling/README.md)) | — |
 
 ## Sizing: the memtable/intervals evidence (cmdshift/platform#171)
 
@@ -187,6 +184,6 @@ The `o2-alerts-library` fluxcd pack (3 of 4 adopted: `flux_helmrelease_failure`,
 
 - `observability-config/logging.limit-range.yaml` sets Container defaults in `observability` — it exists for the **quota-vs-exception gap** (ResourceQuota admission is not skipped by kyverno PolicyExceptions; LimitRange is the only defaults source for exception-exempt containers). Mechanics: [runbooks/local/adding-a-workload.md](../../../runbooks/local/adding-a-workload.md).
 - Two quotas: `compute` (32 pods) + the former `logging` quota renamed `logging-compute` (32 pods, converged from 36 on the re-audit — cmdshift/platform#186) — two `ResourceQuota/compute` objects in one namespace would both charge every pod (cmdshift/platform#120). A quota-exceeded ReplicaSet does NOT self-heal when the quota is raised — annotate the stuck RS (cmdshift/platform#155).
-- All VPAs are **Off mode** — recommendations only, never mutation (cmdshift/platform#62). The chart runs the recommender only; `install.crds: Create` / `upgrade.crds: CreateReplace` because the CRDs ship in the chart's `crds/` dir (1MB cap a non-issue). Never run `helm test` on the vpa release — the chart renders three resource-less hook pods with no values knob; kyverno would deny them. Off-mode VPAs are hand-maintained (goldilocks removed) and coverage is **complete for every workload controller outside kube-system/flux-system** (cmdshift/platform#186 — the `vpa_recs` gap footer counts 0): a new workload gets one in its group manifest, `<controller>.vertical-pod-autoscaler.yaml` in the group's `-config` dir. kube-system/flux-system stay excluded **by design** — chart-pinned system plumbing, so the calibration table has no cilium/coredns rows there (cloud implication in [clusters/cloud/notes.md](../../clusters/cloud/notes.md)).
+- VPA policy (Off mode, hand-maintained, full coverage, where a new workload's VPA goes): [autoscaling README](../autoscaling/README.md).
 
-Cloud: the manifests port as-is with the deltas in [clusters/cloud/notes.md](../../clusters/cloud/notes.md) — S3 endpoint/TLS differs, the lowered VPA recommendation floors carry over.
+Cloud: the manifests port as-is with the deltas in [clusters/cloud/notes.md](../../clusters/cloud/notes.md) — S3 endpoint/TLS differs.

@@ -24,7 +24,7 @@ description: Setting or auditing container resources. The sizing convention (lea
 | `request_audit [pct]` | are **requests** honest for scheduling? (≥100% of memory request = first evicted under node pressure) |
 | `vpa_recs [ns]` | what does **VPA** recommend for this workload? (the recommendation side — P99-shaped candidate requests from the Off-mode VPAs) |
 
-A VPA recommendation is a **candidate request, not a drop-in** — cross-check it against the usage audits and the convention above (request ≈ P99 × 1.2, limit = 1.5 × request) before editing manifests. The VPAs are Off mode and hand-maintained per workload (goldilocks the auto-creator was removed; new workloads get a VPA in their group manifest — see `manifests/bases/observability/README.md`).
+A VPA recommendation is a **candidate request, not a drop-in** — cross-check it against the usage audits and the convention above (request ≈ P99 × 1.2, limit = 1.5 × request) before editing manifests. The VPAs are Off mode and hand-maintained per workload (goldilocks the auto-creator was removed; new workloads get a VPA in their group manifest — see `manifests/bases/autoscaling/README.md`).
 
 **Store decision (cmdshift/platform#186, resolving cmdshift/platform#171)**: O2 **is** the
 metrics store — `prometheus_query` speaks PromQL to O2's Prometheus-compat

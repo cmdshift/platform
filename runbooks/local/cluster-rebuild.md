@@ -72,12 +72,15 @@ terraform -chdir=cluster/local apply -auto-approve            # only bootstrap +
 Then watch convergence — **expect ~10 minutes**, progressing through the dependency chain in this order:
 
 ```
-sources → crds → namespaces → certificates → certificates-config
+sources → crds → namespaces → security (tetragon) → autoscaling (vpa) → security-config
+→ secrets → certificates → certificates-config
 → networking (cilium: the long pole; encryption = wireguard, cmdshift/platform#41)
 → flux → flux-config (adopts the Bucket + root) → policies
-→ storage → observability → observability-config
-→ backups
+→ storage → datastores → access → observability → observability-config
+→ backups → scanning
 ```
+
+Nothing that runs pods starts before `security-config` (`dependency_audit` enforces it), so a stall in the first line holds the whole tree — check `security`/`autoscaling`/`security-config` first.
 
 Watch convergence with `flux_wait` (interactive cap ~15) or `flux_wait -c` for an instant no-reconcile verdict; the triage if something stalls is [reconciliation-stuck.md](reconciliation-stuck.md):
 

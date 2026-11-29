@@ -9,6 +9,7 @@ spec:
   dependsOn:
     - name: networking
     - name: secrets-config
+    - name: security-config
   sourceRef:
     kind: Bucket
     name: main
