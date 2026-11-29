@@ -515,6 +515,16 @@ cmdshift/platform#28, cmdshift/platform#60).
   `tetra -o json` are the event surfaces; log sinks never see them.
 - The probe pod is deleted on exit; a crashed run leaves
   `tetragon-probe-<pid>` in flux-system.
+- **The probe proves the policy, not every image**: its busybox image
+  hardlinks every applet, so `/bin/sh` reaches the hook as `/bin/sh`. The
+  hook matches the RESOLVED path, so an image whose `/bin/sh` is a symlink
+  (alpine: `-> /bin/busybox`) can survive while the probe dies — the flux
+  controllers did until `/bin/busybox` joined the lists. For a new image
+  family, also `kubectl exec <pod> -- /bin/sh -c true` into a running pod
+  (expect 137).
+- An `Exists`-only selector (`exec-deny-list-backups-jobs`) yields no probe
+  label — the probe lands out of scope and reads exit 0 / NPOST 0; that is
+  the known limitation, not a regression.
 
 ### `cilium_test`
 

@@ -34,6 +34,8 @@ spec:
                 - /usr/bin/bash
                 - /usr/bin/dash
                 - /usr/bin/zsh
+                - /bin/busybox
+                - /usr/bin/busybox
                 - /usr/bin/python
                 - /usr/bin/perl
                 - /usr/bin/ruby
