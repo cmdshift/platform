@@ -14,7 +14,7 @@ The Talos-in-Docker cluster itself: talos node containers (ctrl + work), machine
 
 - **`base.tftpl.yaml`** — shared machine config: nameservers, cert SANs, node labels, kubelet flags.
 - **`cluster.tftpl.yaml`** — cluster-level patch: control-plane endpoint, apiserver cert SANs, OIDC flags (`oidc-issuer-url`'s trailing slash is load-bearing — the apiserver exact-matches the discovery doc's `iss`), `extraVolumes` hostPath mount for the OIDC CA (without it the apiserver crash-loops at OIDC init with no container logs), the audit policy, CNI none (cilium installs later), kube-proxy disabled.
-- **`ctrl.tftpl.yaml`** — ctrl-only: the OIDC CA file, Talos API access roles/namespaces for kubelet-verified image pulls and etcd backups.
+- **`ctrl.tftpl.yaml`** — ctrl-only: the OIDC CA file, Talos API access roles/namespaces for direct Talos API consumption from pods (etcd backups; image pulls are not gated by the namespace list since Talos 1.13, cmdshift/platform#234).
 - **`work.tftpl.yaml`** — work-only extras (currently a stub).
 - **`haproxy.tftpl.cfg`** — legacy control-plane LB config, retained but fully commented out (the live `:6443`/`:50000` frontends moved to the `load` module's template).
 - **`kubeconfig-oidc.tftpl.yaml`** — the OIDC kubeconfig twin.
