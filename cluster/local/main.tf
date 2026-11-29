@@ -85,7 +85,8 @@ module "registry" {
 module "images" {
   source = "./images"
   depends_on = [
-    module.registry
+    module.registry,
+    module.load
   ]
   registry_hostname = module.conf.registry.services.main.hostname
   registry_username = module.registry.registry_username
