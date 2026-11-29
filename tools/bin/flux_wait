@@ -14,7 +14,8 @@
 # Poll loop: reconcile, sleep 5s (the reconcile is synchronous — flux has
 # already applied by the time it returns; the sleep lets the tree start
 # cascading), then poll. Each poll first greps for REAL failures: Ready=False
-# with a message that is not a dependency-wait state. Dependency-wait
+# (never Unknown — that is in-progress) with a message that is not a
+# dependency-wait state. Dependency-wait
 # messages are matched UNANCHORED as substrings ("is not ready",
 # "revision is not up to date") — flux composes them freely
 # ("dependency 'x/observability' revision is not up to date") and anchored
@@ -46,13 +47,13 @@ pending_kustomizations() {
     | awk '$3 != "True" {printf "%s ", $1}'
 }
 
-# one line per not-Ready group: "<name>: <reason or pending>"
+# one line per not-Ready group: "<name>|<Ready status>|<message>"
 group_states() {
   kubectl -n flux-system get kustomizations -o json 2>/dev/null | jq -r '
     .items[]
     | select(.status.conditions // [] | map(select(.type == "Ready" and .status == "True")) | length == 0)
-    | (.metadata.name) + "|"
-      + ((.status.conditions // []) | map(select(.type == "Ready")) | first | .message // "" )
+    | ((.status.conditions // []) | map(select(.type == "Ready")) | first) as $c
+    | (.metadata.name) + "|" + ($c.status // "Unknown") + "|" + ($c.message // "")
     | gsub("\n"; " ")' | sort
 }
 
@@ -63,7 +64,7 @@ print_states() {
     return 1
   fi
   while IFS= read -r state; do
-    local name="${state%%|*}" msg="${state#*|}"
+    local name="${state%%|*}" msg="${state#*|*|}"
     if [ -n "$msg" ]; then
       echo "  $name: $msg"
     else
@@ -87,14 +88,15 @@ is_dependency_wait() {
 # prints real failing groups' messages; rc 0 if any Ready=False that is NOT
 # a dependency-wait state (see is_dependency_wait)
 failures() {
-  local states state name msg
+  local states state name status msg rest
   states="$(group_states)" || return 1
   local out=""
   while IFS= read -r state; do
-    name="${state%%|*}" msg="${state#*|}"
-    # Ready=False with an empty message is a transitioning group, not a real
-    # failure — classified as pending
-    if [ -n "$msg" ] && ! is_dependency_wait "$msg"; then
+    name="${state%%|*}" rest="${state#*|}"
+    status="${rest%%|*}" msg="${rest#*|}"
+    # Ready=Unknown (Reconciliation in progress) and Ready=False with an
+    # empty message are transitioning groups, not real failures — pending
+    if [ "$status" = "False" ] && [ -n "$msg" ] && ! is_dependency_wait "$msg"; then
       out+="${out:+ ;; }$name: ${msg:-<no message>}"
     fi
   done <<< "$states"

@@ -235,6 +235,11 @@ check the sync container (stopped?) and storage container (rustfs down?). A
   not failure. The unanchored dependency-wait match cost a debugging round
   when an anchored regex aborted mid-cascade (cmdshift/platform#58
   session).
+- **Only Ready=False can be a failure** — Ready=Unknown
+  (`Reconciliation in progress`) is pending. The classifier once ignored
+  the status and aborted poll 1 of a fresh rebuild the moment a lone
+  first-wave group (`security`, with everything else dependency-waiting on
+  `security-config`) was mid-install.
 - Default 42 polls is sized for the fresh-rebuild worst case (~10m).
   **Interactive reality check**: a single-group change is green within ~5
   polls (~1m); pending past ~8 polls is almost always **failing, not slow**
