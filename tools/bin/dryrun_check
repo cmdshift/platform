@@ -10,12 +10,16 @@
 #   dryrun_check <path>            # kustomize build <path>, per-doc dry-run
 #   dryrun_check <built.yaml>      # validate an already-built multi-doc file
 #
+# Unlike cr_validate it validates generated ConfigMaps/values too (no
+# "apiVersion not set" filter), so the CM-size and content traps surface here.
 # ${VAR} tokens (flux postBuild.substitute interpolation — the controller
 # substitutes after build, so the raw kustomize output still carries them)
 # are resolved from the group's Kustomization CR (manifests/clusters/local/
 # <basename>.yaml, spec.postBuild.substitute) before validation; any token
 # left after substitution is a hard FAIL — a surviving token reconciles
-# silently and breaks later at runtime.
+# silently and breaks later at runtime. Substitution happens only in dir
+# mode: built-file mode has no group CR to read, so tokens in an
+# already-built file FAIL (substitute before validating).
 #
 # Exit 0 = every object passes (or nothing to validate). Exit 1 = at least
 # one object failed (each failure listed as `FAIL <kind>/<name>: <reason>`).

@@ -5,8 +5,12 @@
 # Catches exactly what wedges a kustomization apply ("field not declared in
 # schema", bad kinds, admission-webhook denials) WITHOUT the flux round-trip.
 # Run it on any new/changed CR before sync_wait — the kustomize-controller
-# dry-runs everything first, so one bad field blocks the whole group (observed
-# twice with TracingPolicies).
+# dry-runs everything first, so one bad field blocks the whole group.
+# -n sets the namespace for namespaced objects whose namespace doesn't exist
+# yet; cluster-scoped objects ignore it.
+# CRs only: raw-YAML files folded into a ConfigMap via configMapGenerator
+# (values or rules files) fail with "apiVersion not set"; check those with
+# yaml_lint, or dryrun_check on the build.
 # Exit 0 = all pass, 1 = any FAIL, 2 = usage error.
 
 usage() {

@@ -2,7 +2,10 @@
 # CPU usage-vs-limits + throttling audit — the sibling of memory_audit.
 #   cpu_audit [threshold_pct]   # default 50
 # Throttling first (the silent killer — the resource-sizing skill): top 10
-# containers by % of CFS periods throttled (1h rate), via prometheus_query.
+# containers by % of CFS periods throttled (1h rate), via prometheus_query
+# (must sit in the same dir). The 1h rate needs ~1h of history after a store
+# or scrape change before rows populate. A rejected query prints
+# prometheus_query's error on stderr and the limits table still runs.
 # Then usage-vs-limits table, millicores normalized ("2" cores parses as 2m
 # in naive scripts, the cpu twin of memory_audit's '1Gi' bug).
 # Exit 0 = audited, 2 = usage error.

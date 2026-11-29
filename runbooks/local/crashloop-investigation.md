@@ -19,7 +19,8 @@ A silent exit with nothing in the logs is almost always an OOMKill — the proce
 
 ## 2. Kyverno or workload?
 
-If admission denied the pod: its template violates a policy (missing requests/limits, `runAsNonRoot`, seccomp, capabilities, `:latest`). Fix the workload if it's ours. If a controller/operator generates non-compliant pods and offers no config knobs (e.g. the thanos-operator's config-reloader sidecar in its day), add a **scoped PolicyException** — `policies-config/*.policy-exception.yaml`, namespace + name-prefix matching, with the rationale recorded in the group README (comment rules: the `writing-yaml` skill, Comments section); a LimitRange can be the better fix for resource-less exempt containers (cmdshift/platform#111).
+If admission denied the pod: its template violates a policy (missing requests/limits, `runAsNonRoot`, seccomp, capabilities, `:latest`). Fix the workload if it's ours. If a controller/operator generates non-compliant pods and offers no config knobs (e.g. an operator's config-reloader sidecar), add a **scoped PolicyException** — `policies-config/*.policy-exception.yaml`, namespace + name-prefix matching, with the rationale recorded in the group README (comment rules: the `writing-yaml` skill, Comments section); a LimitRange can be the better fix for resource-less exempt containers.
+- **No pod at all (DaemonSet desired > current, no Pending pod)**: the DS controller hasn't created it yet; any annotation nudge re-fires the controller loop (the nudge itself passes through admission, so mid-admission-lag it can be denied too).
 
 ## 3. Memory: limit too low, or a leak?
 
@@ -29,23 +30,23 @@ Usage vs limits across the cluster (Mi/Gi handled — `1Gi` silently parses as `
 memory_audit 50
 ```
 
-Snapshot proves nothing — judge the trend. **And for an OOMKill specifically, a below-limit snapshot does not clear the limit either**: transient bursts kill between snapshots (seaweed volume server died at a 240Mi limit while `kubectl top` showed 183Mi) — pull the range query and judge headroom against the burst peak, not the last observed value ([memory-sizing-audit.md](memory-sizing-audit.md) §4).
+Snapshot proves nothing — judge the trend. **And for an OOMKill specifically, a below-limit snapshot does not clear the limit either**: transient bursts kill between snapshots (a volume server was OOMKilled at a 240Mi limit while `kubectl top` read 183Mi) — pull the range query and judge headroom against the burst peak, not the last observed value ([memory-sizing-audit.md](memory-sizing-audit.md) §4).
 
 ```
-prometheus_query 'max_over_time(k8s_pod_memory_working_set{k8s_namespace_name="<ns>"}[6h])'   # O2 shape: kubeletstats family, NOT container_memory_working_set_bytes (tools/bin/README.md → prometheus_query)
+prometheus_query 'max_over_time(k8s_pod_memory_working_set{k8s_namespace_name="<ns>"}[6h])'   # O2 shape: kubeletstats family, NOT container_memory_working_set_bytes (`prometheus_query --help`)
 ```
 
 For the metrics store (OpenObserve), also check cardinality per metric (`prometheus_query -c 'count by (service_name) (<metric>)'` — O2 rejects name-less selectors like `{__name__=~".+"}`) — memory growth usually tracks series growth.
 
-The `ContainerOOMKilled` alert (O2 → SMTP → mailpit) catches ceiling hits that go unnoticed in logs. **Alerts are readable at http://mail.cloud.test (`mailpit`).**
+The `pod_oom_killed` detector (O2 → SMTP → mailpit) catches ceiling hits that go unnoticed in logs. **Alerts are readable at http://mail.cloud.test (`mailpit`).**
 
 ## 4. Fix and verify
 
-Size per the convention (AGENTS.md → Do list: request ≈ P99 × 1.2, limit = 1.5 × request); deliberate deviations (velero: request ≈ P99×1.2 covering the observed kopia burst, with the 512Mi limit holding the spike-absorption role, cmdshift/platform#219) record their rationale in the group README's sizing decision (comment rules: the `writing-yaml` skill, Comments section, cmdshift/platform#43). Bump, reconcile from the root, then confirm stability across **at least one full failure cycle** — velero's cycle was ~14 min, so a few minutes of uptime proved nothing. For trend-driven cases (prometheus), watch the next day's trend rather than the immediate snapshot.
+Size per the convention (AGENTS.md → Do list: request ≈ P99 × 1.2, limit = 1.5 × request); deliberate deviations (velero: request ≈ P99×1.2 covering the observed kopia burst, with the 512Mi limit holding the spike-absorption role) record their rationale in the group README's sizing decision (comment rules: the `writing-yaml` skill, Comments section). Bump, reconcile from the root, then confirm stability across **at least one full failure cycle** — velero's cycle was ~14 min, so a few minutes of uptime proved nothing. For trend-driven cases (prometheus), watch the next day's trend rather than the immediate snapshot.
 
 ## Worked example
 
-velero, 2026-09-05: CrashLoopBackOff, 20 restarts, OOMKilled exit 137, logs end silently right after `Start to prepare repo` (kopia repo preparation). Limit was 132Mi — too small for repo prep. The 3am fs-backup failed as collateral (server kept dying mid-run). Fix: 88Mi/132Mi → 256Mi/512Mi, verified by `Prepare repo complete` in startup logs plus zero restarts past one full crash cycle.
+Worked example (velero): CrashLoopBackOff, 20 restarts, OOMKilled exit 137, logs end silently after `Start to prepare repo`. A 132Mi limit was too small for kopia repo prep; the nightly fs-backup failed as collateral. Fix: 88Mi/132Mi → 256Mi/512Mi, verified by `Prepare repo complete` plus zero restarts past one full crash cycle.
 
 ---
 

@@ -1,20 +1,22 @@
 # scanner
 
-The trivy scanner service (`scanner-cloud.test`, static IP .7): `angos scanner trivy` answers the registry's scan jobs with SARIF reports, stored as OCI referrers beside the scanned image.
+The trivy scanner service: `angos scanner trivy` answers the registry's scan jobs with SARIF reports, stored as OCI referrers beside the scanned image.
 
-## Scanner engine
+## scanner
 
-The `-trivy` image variants stopped at angos 1.9.2; from 1.10 the **plain** angos image execs the engine from `PATH` (`failed to run: No such file or directory` = engine missing). The engine binary is provisioned into the `platform-scanner-engine` volume by `null_resource.scanner_engine` (one-shot copy from the pinned `aquasec/trivy` image, re-run on every pin bump — kreuzwerker can't express docker image mounts), mounted at `/opt/scanner` with `PATH=/opt/scanner:/opt/scanner/usr/local/bin` and `XDG_CACHE_HOME=/tmp` (trivy DB lives in the cache volume, world-writable not needed — the volume is `nobody`-owned). The angos pin in `registry/data.tf` and the pins here move **in lockstep** — same release line (scan-images.md step 3).
+### Traps
 
-## Sizing and cadence
+- **The engine comes from a volume, not the image.** The `-trivy` image variants stop at angos 1.9.2; the plain angos image execs trivy from `PATH` (`failed to run: No such file or directory` = engine missing). `null_resource.scanner_engine` copies the binary from the pinned `aquasec/trivy` image into the `platform-scanner-engine` volume (one-shot, re-run on every trivy digest change; kreuzwerker can't express docker image mounts). It mounts at `/opt/scanner` with `PATH=/opt/scanner:/opt/scanner/usr/local/bin`.
+- **The angos pin moves in lockstep with `registry/data.tf`**: same release line, because the scan API isn't guaranteed stable across mismatched versions.
+- **The token must match the registry's.** `random_password.scan_token` is generated here and consumed by the registry module through the `scan_token` output; the registry sends it with every scan request, so the two modules move together.
 
-Trivy scans one image at a time whatever the concurrency setting; a first scan downloads the DB into the cache volume, later scans reuse it. Scan policies live in the registry config (`registry/templates/config.tftpl.toml`): landing scans + a 7-day refresh rule.
+### Facts
 
-The trivy scan companion (`scanner-cloud.test`, static IP .8): the angos `1.8.0-trivy` image running `scanner trivy`, serving the SARIF scan endpoint the registry POSTs to on cache-miss image stores. Pulls scan targets back through `registry.cloud.test` over the external proxy, dual-attached to the bridge for upstream internet (trivy downloads its own vuln DB).
+- **Endpoint**: `scanner.cloud.test` (`10.0.128.7:8766`, behind the LB), image `project-angos/angos` (`scanner/data.tf`), config `templates/config.tftpl.toml`.
+- It pulls scan targets back through `registry.cloud.test` via the LB, and it is dual-attached to the bridge network for upstream internet (trivy downloads its own vuln DB).
+- **Cache volume**: `platform-scanner-cache`, mounted at `/tmp` with `XDG_CACHE_HOME=/tmp`, holds the trivy DB (`nobody`-owned, no chown needed), so only the first scan downloads it.
+- Trivy scans one image at a time whatever the concurrency setting. Scan policies (landing scans + a 7-day refresh rule) live in the registry config ([registry/README.md](../registry/README.md) `## scanning`).
 
-## Notes
+### Sizing
 
-- **Memory 768Mi** is a start-then-audit value covering the trivy DB + scan working set — audit before bumping or shrinking.
-- **Cache volume** `platform-scanner-cache` (`/cache`) holds the vuln DB so cold scans stay rare.
-- The `token` (sensitive) must match the token the registry was configured with — the registry POSTs it with every scan request. It's generated in `scanner/` itself as `random_password.scan_token` and consumed by the registry module through that output, so the two modules move together.
-- The angos pin here bumps **in lockstep with `registry/data.tf`** — same release line, and the scan API is not guaranteed stable across mismatched versions.
+- **Memory 768Mi**, a start-then-audit value covering the trivy DB + scan working set. Audit before bumping or shrinking.

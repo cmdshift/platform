@@ -3,7 +3,14 @@
 #   rustfs ls main/flux --recursive
 #   rustfs object remove main/backups/<key>
 #   rustfs mirror --remove /tmp/manifests/ main/flux/manifests/
-#   rustfs -h                    # this header; `rustfs <subcommand> --help` reaches rc
+#   rustfs -h                    # this header (first argument only);
+#                                # `rustfs <subcommand> --help` reaches rc
+# rc quirks: `rc rm --recursive` silently removes nothing (use `object
+# remove` per key or `mirror --remove`), `ls` needs --recursive, and buckets
+# are auto-provisioned. Procedures: the rustfs-ops skill and
+# runbooks/local/rustfs-operations.md.
+# A stopped container exits 1 pointing at the terraform/docker `storage`
+# stack instead of docker's generic "No such container".
 # Exit codes: rc's own, 1 = storage container down, 2 = usage error.
 
 usage() {

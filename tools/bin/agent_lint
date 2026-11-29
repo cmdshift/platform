@@ -1,56 +1,76 @@
 #!/usr/bin/env bash
 # Lint the agent-facing docs surfaces against the repo's conventions.
-#   agent_lint              # lint the repo
-#   agent_lint -v           # also print bare-ref FAIL lines
-#   agent_lint --root DIR   # lint a fixture tree laid out like the repo
+#   agent_lint [-v] [--root DIR] [PATH...]
+#   agent_lint                      # lint the repo
+#   agent_lint AGENTS.md runbooks/local   # lint only these files / dirs
+#   agent_lint -v                   # also print the line under refs/history WARNs
+#   agent_lint --root DIR           # lint a fixture tree laid out like the repo
+# Run it before committing any change to skills, AGENTS.md, .opencode/agents/,
+# opencode.jsonc, runbooks, the READMEs, or tools/bin.
+# PATH args are repo-relative (relative to --root when given); a directory
+# selects every in-scope file under it. With PATH args every check runs only
+# on the named files, so one change can be gated while the rest of the tree
+# is over budget; a PATH outside every scope is a WARN, a missing PATH is a
+# usage error.
+# Doc scope: skills (.agents/skills/*/SKILL.md), AGENTS.md, .opencode/agents/*.md,
+#   tools/bin/README.md, runbooks/local/*.md, and the READMEs: manifests/README.md,
+#   manifests/clusters/local/README.md, manifests/bases/*/README.md,
+#   cluster/local/**/README.md (dot-dirs skipped), manifests/clusters/cloud/notes.md.
+#   Never checked: CHANGELOG.md, README.md, cluster/local/ARCHITECTURE.md.
 # Checks (FAIL unless marked WARN):
-#   frontmatter  every .agents/skills/<dir>/SKILL.md frontmatter parses,
-#                name == <dir>, description is set
+#   paths        WARN for a PATH arg that matches no in-scope file
+#   frontmatter  every SKILL.md frontmatter parses, name == <dir>, description set
 #   agents       .opencode/agents/*.md frontmatter carries none of:
 #                temperature permission bash tools maxSteps model steps
+#                (V1 keys, model pins, step caps)
 #   config       opencode.jsonc parses (jq; JSON comments are not supported);
 #                skipped when --root is a subtree (no .git there)
-#   links        relative markdown links resolve — skills, AGENTS.md, agents,
-#                tools/bin/README.md, runbooks/local/*.md,
-#                manifests/bases/*/README.md
-#   bare-refs    no bare #N issue refs, including hyphen-preceded ones
-#                like post-#54 (write cmdshift/platform#N) — skills,
-#                AGENTS.md, agents, tools/bin/README.md, runbooks/local,
-#                manifests/README.md, manifests/clusters/cloud/notes.md,
-#                manifests/bases/*/README.md, cluster/local/README.md;
-#                CHANGELOG.md is not checked
-#   dates        no YYYY-MM or YYYY-MM-DD dates — skills, AGENTS.md, agents,
-#                tools/bin/README.md, manifests/bases/*/README.md,
-#                manifests/clusters/cloud/notes.md (runbooks excluded:
-#                incidents.md is the dated home by contract)
+#   links        relative markdown links resolve — doc scope; inline links
+#                only (anchors and reference-style links are not checked)
+#   budgets      bytes (1 token ≈ 4 bytes): AGENTS.md <= 10000, each SKILL.md
+#                <= 6000, each .opencode/agents/*.md <= 6000, each README
+#                section <= 3200 (a section runs from a "## " heading to the
+#                next one or EOF; text before the first "## " is its own
+#                section; headings inside code fences don't split); skill
+#                description <= 40 words
+#   refs         WARN for any cmdshift/platform#N, bare #N (post-#N too), or
+#                github.com/cmdshift/platform issue/PR URL — doc scope;
+#                upstream owner/repo#N refs pass
+#   history      WARN for history phrasing (HISTORY_RE, case-insensitive;
+#                passive "is used to" and "if ... were" don't count) — doc scope
+#   dates        no YYYY-MM or YYYY-MM-DD dates — doc scope; a non-digit must
+#                follow the month, so CVE IDs (CVE-2026-111497) pass
 #   tools        every executable in tools/bin has a quick-reference row
 #                (| `name` |) in tools/bin/README.md and is named in a skill
-#                or AGENTS.md
-#   removed      no removed-component names (mimir loki alloy seaweedfs
-#                kubescape thanos emqx rabbitmq nats kubeblocks goldilocks
-#                beyla k8s-monitoring kube-prometheus tempo grafana
-#                alertmanager lgtm) — skills,
-#                AGENTS.md, agents, tools/bin/README.md,
-#                manifests/README.md, manifests/bases/*/README.md
-#                (runbooks excluded: incidents.md is the dated home by
-#                contract); a line containing removed / historical /
-#                went with / gone since / replaces / replaced / teardown /
-#                superseded is history and passes
-#   size         WARN for a SKILL.md over 6144 bytes
+#                or AGENTS.md; with PATH args it covers the named executables,
+#                or all of them when tools/bin/README.md, AGENTS.md, or a
+#                skill is named
+#   removed      no removed-component names (DENY) — doc scope; a line saying
+#                "replaces", "replaced by", or "instead of" passes
+# Gotchas: frontmatter is parsed one file at a time with
+# `yq --front-matter=extract` (the multi-file glob form is broken).
+# opencode.jsonc goes through jq, so adding JSON comments FAILs the config
+# check: switch the parser first. Test a check against a fixture tree with
+# --root; never mutate real skills to exercise it.
 # Exit 0 = no FAIL (warnings allowed), 1 = at least one FAIL, 2 = usage error.
 
 set -uo pipefail
 
 ROOT='' VERBOSE=0 FAILS=0 WARNS=0
+ARGS=() TARGETS=()
 DENY='(^|[^A-Za-z0-9])(mimir|loki|alloy|seaweed(fs)?|kubescape|thanos|emqx|rabbitmq|nats|kubeblocks|goldilocks|beyla|k8s-monitoring|kube-prometheus|tempo|grafana|alertmanager|lgtm)([^A-Za-z0-9]|$)'
-HISTORY='removed|historical|went with|gone since|replaces|replaced|teardown|superseded'
+SUBSTITUTE='replaces|replaced by|instead of'
 BARE_REF='(^|[^A-Za-z0-9_./])#[0-9]+([^0-9A-Za-z_]|$)'
+REF="cmdshift/platform#[0-9]+|github\\.com/cmdshift/platform/(issues|pull)/[0-9]+|$BARE_REF"
+REF_TOKEN='cmdshift/platform#[0-9]+|github\.com/cmdshift/platform/(issues|pull)/[0-9]+|#[0-9]+'
+HISTORY_RE='(^|[^a-z])(previously|originally|formerly|historically|no longer|anymore|used to|went with|gone since|at the time|in the past|back when|until recently|nowadays|these days|(was|were) (changed|removed|replaced|renamed|dropped|switched|reverted|added|introduced|moved|bumped))([^a-z]|$)'
+HISTORY_OK='(^|[^a-z])(is|are|be|been|being|get|gets|got) used to|(^|[^a-z])if [^,.;]* were '
 DATE='20[0-9][0-9]-[0-1][0-9]([^0-9]|$)'
 BANNED_KEYS='temperature permission bash tools maxSteps model steps'
-SKILL_MAX=6144
+AGENTS_MAX=10000 SKILL_MAX=6000 AGENT_MAX=6000 SECTION_MAX=3200 DESC_WORDS=40
 
 usage() {
-  echo "usage: agent_lint [-v] [--root DIR]" >&2
+  echo "usage: agent_lint [-v] [--root DIR] [PATH...]" >&2
   exit 2
 }
 
@@ -69,10 +89,53 @@ existing() { # paths (unmatched globs included) -> the ones that exist, one per 
   done
 }
 
+targeted() { # repo-relative path -> 0 when there are no PATH args or it is (under) one
+  local t
+  [ "${#TARGETS[@]}" -eq 0 ] && return 0
+  for t in "${TARGETS[@]}"; do
+    case "$1" in "$t"|"$t"/*) return 0 ;; esac
+  done
+  return 1
+}
+
+only_targets() { # stdin paths -> the ones the PATH args select
+  local f
+  while IFS= read -r f; do
+    if targeted "$(rel "$f")"; then printf '%s\n' "$f"; fi
+  done
+}
+
 skill_files() { existing "$ROOT"/.agents/skills/*/SKILL.md; }
 agent_files() { existing "$ROOT"/.opencode/agents/*.md; }
 core_docs() { skill_files; existing "$ROOT/AGENTS.md"; agent_files; existing "$ROOT/tools/bin/README.md"; }
 runbook_docs() { existing "$ROOT"/runbooks/local/*.md; }
+cluster_local_readmes() { # cluster/local/**/README.md, dot-dirs (.terraform, .temp) pruned
+  [ -d "$ROOT/cluster/local" ] || return 0
+  find "$ROOT/cluster/local" -name '.*' -prune -o -name README.md -type f -print | LC_ALL=C sort
+}
+readme_docs() {
+  existing "$ROOT/manifests/README.md" "$ROOT/manifests/clusters/local/README.md" \
+    "$ROOT"/manifests/bases/*/README.md "$ROOT/manifests/clusters/cloud/notes.md"
+  cluster_local_readmes
+}
+doc_files() { core_docs; runbook_docs; readme_docs; }
+tool_files() {
+  local s
+  for s in "$ROOT"/tools/bin/*; do
+    if [ -f "$s" ] && [ -x "$s" ]; then printf '%s\n' "$s"; fi
+  done
+}
+
+check_paths() {
+  local t f hit
+  for t in "${TARGETS[@]}"; do
+    hit=0
+    while IFS= read -r f; do
+      case "$(rel "$f")" in "$t"|"$t"/*) hit=1; break ;; esac
+    done < <(doc_files; tool_files; existing "$ROOT/opencode.jsonc")
+    if [ "$hit" -eq 0 ]; then warn "$t: outside every agent_lint scope — nothing checked"; fi
+  done
+}
 
 check_frontmatter() {
   local f dir name desc
@@ -89,7 +152,7 @@ check_frontmatter() {
     desc=$(yq --front-matter=extract '.description // ""' "$f" 2>/dev/null)
     if [ "$name" != "$dir" ]; then fail "$(rel "$f"): name '$name' != directory '$dir'"; fi
     if [ -z "$desc" ]; then fail "$(rel "$f"): description missing"; fi
-  done < <(skill_files)
+  done < <(skill_files | only_targets)
 }
 
 check_agents() {
@@ -104,14 +167,15 @@ check_agents() {
         fail "$(rel "$f"): frontmatter key '$k' — V1 or pinned key (V2 permissions live in opencode.jsonc)"
       fi
     done
-  done < <(agent_files)
+  done < <(agent_files | only_targets)
 }
 
 check_config() {
   local f="$ROOT/opencode.jsonc" err
+  targeted opencode.jsonc || return 0
   if [ ! -f "$f" ]; then
     # no .git sentinel -> --root points at a subtree; the config belongs to the repo root
-    [ -e "$ROOT/.git" ] || return
+    [ -e "$ROOT/.git" ] || return 0
     fail "opencode.jsonc: missing"
     return
   fi
@@ -139,37 +203,108 @@ check_links() {
       esac
       if [ ! -e "$p" ]; then fail "$(rel "$f"):$line: dead link ($t)"; fi
     done < <(grep -noE '\]\([^)[:space:]]+\)' "$f")
-  done < <(core_docs; runbook_docs; existing "$ROOT"/manifests/bases/*/README.md)
+  done < <(doc_files | only_targets)
 }
 
-check_bare_refs() {
+budget_bytes() { # limit; stdin files -> FAIL per file over the byte budget
+  local limit=$1 f bytes
+  while IFS= read -r f; do
+    bytes=$(wc -c < "$f" | tr -d ' ')
+    if [ "$bytes" -gt "$limit" ]; then fail "$(rel "$f"): $bytes bytes > $limit budget"; fi
+  done
+}
+
+budget_descriptions() { # stdin SKILL.md files -> FAIL per description over the word budget
+  local f desc words
+  while IFS= read -r f; do
+    desc=$(yq --front-matter=extract '.description // ""' "$f" 2>/dev/null) || continue
+    words=$(wc -w <<<"$desc" | tr -d ' ')
+    if [ "$words" -gt "$DESC_WORDS" ]; then fail "$(rel "$f"): description $words words > $DESC_WORDS budget"; fi
+  done
+}
+
+section_sizes() { # file -> "LINE<TAB>BYTES<TAB>HEADING" per ## section; preamble = "(before first ##)"
+  LC_ALL=C awk '
+    function flush() { if (bytes > 0) printf "%d\t%d\t%s\n", start, bytes, head }
+    BEGIN { start = 1; head = "(before first ##)"; bytes = 0; fence = 0 }
+    /^[ \t]*(```|~~~)/ { fence = !fence }
+    !fence && /^## / { flush(); start = NR; head = $0; bytes = 0 }
+    { bytes += length($0) + 1 }
+    END { flush() }
+  ' "$1"
+}
+
+budget_sections() { # stdin README files -> FAIL per ## section over the byte budget
+  local f line bytes head
+  while IFS= read -r f; do
+    while IFS=$'\t' read -r line bytes head; do
+      if [ "$bytes" -gt "$SECTION_MAX" ]; then
+        fail "$(rel "$f"):$line: $head — $bytes bytes > $SECTION_MAX budget"
+      fi
+    done < <(section_sizes "$f")
+  done
+}
+
+check_budgets() {
+  budget_bytes "$AGENTS_MAX" < <(existing "$ROOT/AGENTS.md" | only_targets)
+  budget_bytes "$SKILL_MAX" < <(skill_files | only_targets)
+  budget_bytes "$AGENT_MAX" < <(agent_files | only_targets)
+  budget_descriptions < <(skill_files | only_targets)
+  budget_sections < <(readme_docs | only_targets)
+}
+
+check_refs() {
   local f m
   while IFS= read -r f; do
     while IFS= read -r m; do
-      fail "$(rel "$f"):${m%%:*}: bare issue ref — write cmdshift/platform#N"
+      warn "$(rel "$f"):${m%%:*}: issue ref $(grep -oE "$REF" <<<"${m#*:}" | head -n 1 | grep -oE "$REF_TOKEN" | head -n 1) — docs carry facts; refs live in CHANGELOG.md, commits, PRs"
       if [ "$VERBOSE" -eq 1 ]; then printf '  %s\n' "$(rel "$f"):$m"; fi
-    done < <(grep -nE "$BARE_REF" "$f")
-  done < <(core_docs; runbook_docs; existing \
-    "$ROOT/manifests/README.md" \
-    "$ROOT/manifests/clusters/cloud/notes.md" \
-    "$ROOT"/manifests/bases/*/README.md \
-    "$ROOT/cluster/local/README.md")
+    done < <(grep -nE "$REF" "$f")
+  done < <(doc_files | only_targets)
+}
+
+history_hits() { # file -> "LINE<TAB>PHRASE" for the first history phrase on each line
+  LC_ALL=C awk -v re="$HISTORY_RE" -v ok="$HISTORY_OK" '
+    { l = tolower($0); gsub(ok, " ", l) }
+    match(l, re) {
+      p = substr(l, RSTART, RLENGTH); gsub(/^[^a-z]+|[^a-z]+$/, "", p)
+      printf "%d\t%s\n", NR, p
+    }
+  ' "$1"
+}
+
+check_history() {
+  local f line phrase
+  while IFS= read -r f; do
+    while IFS=$'\t' read -r line phrase; do
+      warn "$(rel "$f"):$line: history phrase '$phrase' — state the current fact"
+      if [ "$VERBOSE" -eq 1 ]; then printf '  %s\n' "$(rel "$f"):$line:$(sed -n "${line}p" "$f")"; fi
+    done < <(history_hits "$f")
+  done < <(doc_files | only_targets)
 }
 
 check_dates() {
   local f m
   while IFS= read -r f; do
     while IFS= read -r m; do
-      fail "$(rel "$f"):${m%%:*}: date $(grep -oE "$DATE(-[0-3][0-9])?" <<<"${m#*:}" | head -n 1) — timeless surface (dated story goes in CHANGELOG.md)"
+      fail "$(rel "$f"):${m%%:*}: date $(grep -oE '20[0-9]{2}-[0-1][0-9](-[0-3][0-9])?' <<<"${m#*:}" | head -n 1) — timeless surface (dated story goes in CHANGELOG.md)"
     done < <(grep -nE "$DATE" "$f")
-  done < <(core_docs; existing "$ROOT"/manifests/bases/*/README.md "$ROOT/manifests/clusters/cloud/notes.md")
+  done < <(doc_files | only_targets)
+}
+
+tool_scope() { # executables the tools check covers under the PATH args
+  if [ "${#TARGETS[@]}" -eq 0 ] \
+     || [ -n "$({ existing "$ROOT/tools/bin/README.md" "$ROOT/AGENTS.md"; skill_files; } | only_targets)" ]; then
+    tool_files
+  else
+    tool_files | only_targets
+  fi
 }
 
 check_tools() {
   local s name readme="$ROOT/tools/bin/README.md" mention_files=()
   while IFS= read -r s; do mention_files+=("$s"); done < <(skill_files; existing "$ROOT/AGENTS.md")
-  for s in "$ROOT"/tools/bin/*; do
-    [ -f "$s" ] && [ -x "$s" ] || continue
+  while IFS= read -r s; do
     name=$(basename "$s")
     if ! grep -qE "^\| \`$name\` \|" "$readme" 2>/dev/null; then
       fail "tools/bin/$name: no quick-reference row (| \`$name\` |) in tools/bin/README.md"
@@ -178,26 +313,16 @@ check_tools() {
        || ! grep -qE "(^|[^A-Za-z0-9_-])$name([^A-Za-z0-9_-]|\$)" "${mention_files[@]}"; then
       fail "tools/bin/$name: not named in any skill or AGENTS.md"
     fi
-  done
+  done < <(tool_scope)
 }
 
 check_removed() {
   local f m
   while IFS= read -r f; do
     while IFS= read -r m; do
-      fail "$(rel "$f"):${m%%:*}: removed component '$(grep -oiE "$DENY" <<<"${m#*:}" | head -n 1 | tr -cd 'A-Za-z')' — reword, or mark the line as history ($HISTORY)"
-    done < <(grep -niE "$DENY" "$f" | grep -viE "$HISTORY")
-  done < <(core_docs; existing "$ROOT/manifests/README.md" "$ROOT"/manifests/bases/*/README.md)
-}
-
-check_size() {
-  local f bytes
-  while IFS= read -r f; do
-    bytes=$(wc -c < "$f" | tr -d ' ')
-    if [ "$bytes" -gt "$SKILL_MAX" ]; then
-      warn "$(rel "$f"): $bytes bytes > $SKILL_MAX — thin-dispatcher target; move narrative to the paired runbook"
-    fi
-  done < <(skill_files)
+      fail "$(rel "$f"):${m%%:*}: removed component '$(grep -oiE "$DENY" <<<"${m#*:}" | head -n 1 | tr -cd 'A-Za-z')' — drop it, or state the substitution ($SUBSTITUTE)"
+    done < <(grep -niE "$DENY" "$f" | grep -viE "$SUBSTITUTE")
+  done < <(doc_files | only_targets)
 }
 
 run_check() { # name function
@@ -205,8 +330,18 @@ run_check() { # name function
   "$2"
 }
 
+normalize_target() { # PATH arg -> repo-relative path on stdout; exit 2 when it isn't under ROOT
+  local p=$1
+  case "$p" in "$ROOT"/*) p=${p#"$ROOT"/} ;; /*) echo "agent_lint: $1 is outside $ROOT" >&2; usage ;; esac
+  while [ "${p#./}" != "$p" ]; do p=${p#./}; done
+  while [ "${p%/}" != "$p" ]; do p=${p%/}; done
+  [ -n "$p" ] && [ "$p" != . ] || { echo "agent_lint: empty PATH ($1) — omit PATH args to lint everything" >&2; usage; }
+  [ -e "$ROOT/$p" ] || { echo "agent_lint: no such path: $p (under $ROOT)" >&2; usage; }
+  printf '%s' "$p"
+}
+
 parse_args() {
-  local default_root
+  local a
   while [ $# -gt 0 ]; do
     case "$1" in
       -h|--help) help; exit 0 ;;
@@ -216,13 +351,15 @@ parse_args() {
         [ -d "$2" ] || { echo "agent_lint: no such directory: $2" >&2; usage; }
         ROOT=$(cd "$2" && pwd)
         shift 2 ;;
-      *) echo "agent_lint: unknown argument $1" >&2; usage ;;
+      --) shift; ARGS+=("$@"); break ;;
+      -*) echo "agent_lint: unknown argument $1" >&2; usage ;;
+      *) ARGS+=("$1"); shift ;;
     esac
   done
   if [ -z "$ROOT" ]; then
-    default_root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || { cd "$(dirname "$0")/../.." && pwd; })"
-    ROOT=$default_root
+    ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || { cd "$(dirname "$0")/../.." && pwd; })"
   fi
+  for a in "${ARGS[@]}"; do TARGETS+=("$(normalize_target "$a")") || exit 2; done
 }
 
 agent_lint() {
@@ -231,16 +368,18 @@ agent_lint() {
     echo "agent_lint: needs yq and jq on PATH" >&2
     exit 2
   fi
+  if [ "${#TARGETS[@]}" -gt 0 ]; then run_check paths check_paths; fi
   run_check frontmatter check_frontmatter
   run_check agents check_agents
   run_check config check_config
   run_check links check_links
-  run_check bare-refs check_bare_refs
+  run_check budgets check_budgets
+  run_check refs check_refs
+  run_check history check_history
   run_check dates check_dates
   run_check tools check_tools
   run_check removed check_removed
-  run_check size check_size
-  echo "agent_lint: $FAILS FAIL, $WARNS WARN ($ROOT)"
+  echo "agent_lint: $FAILS FAIL, $WARNS WARN ($ROOT${TARGETS[*]:+; ${#TARGETS[@]} PATH arg(s)})"
   [ "$FAILS" -eq 0 ]
 }
 

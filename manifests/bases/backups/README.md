@@ -1,62 +1,74 @@
 # backups
 
-Velero + talos-backup (etcd snapshots) + `backups-config/` (BSL, backup schedules, secrets). Velero operations (nightly check, drills, restore shapes, CLI quirks): [runbooks/local/velero-backups.md](../../../runbooks/local/velero-backups.md) and the `velero-ops` skill. Etcd snapshot operations (decrypt, restore mechanics): [runbooks/local/etcd-backups.md](../../../runbooks/local/etcd-backups.md).
+Velero (with its node-agent and kopia repo maintenance) and talos-backup (etcd snapshots). The Schedule, volume policy, BSL, quota, and VPAs live in [backups-config](../backups-config/README.md). Velero operations (nightly check, drills, restore shapes, CLI quirks): the `velero-ops` skill and [runbooks/local/velero-backups.md](../../../runbooks/local/velero-backups.md). Etcd snapshot operations: [runbooks/local/etcd-backups.md](../../../runbooks/local/etcd-backups.md).
 
-## talos-backup (etcd snapshots, cmdshift/platform#94 phase 1)
+## backups
 
-In-cluster CronJob (04:00 daily, after velero's 03:00 — the pipelines stay independent): `talosctl etcd snapshot` via a Talos `ServiceAccount` CR (`os:etcd:backup` role), zstd-compressed, age-encrypted, pushed to rustfs `backups/talos/`. Restore/decrypt: the etcd-backups runbook.
+### Traps
 
-- **Explicit `S3_PREFIX: talos` on the CronJob** (cmdshift/platform#94): without it the image derives the key from `CLUSTER_NAME` and PUTs at the bucket root — and velero's BSL validation (`IsValid`) **rejects any directory it doesn't own under the BSL root** and, with no BSL prefix, marked the shared BSL `Unavailable` — every backup then lands `FailedValidation` (`VeleroBslUnavailable` + VeleroBackupFailed's validation arm alert, cmdshift/platform#231). The BSL carries the matching `objectStorage.prefix: velero`; shared-bucket rule: **every writer to the `backups` bucket owns a distinct top-level prefix, and nothing but velero writes under `velero/`**.
-- **Jobs age out 24h after finishing** (`jobTemplate.spec.ttlSecondsAfterFinished`, cmdshift/platform#239): `job_failed` is a level signal, so a retained failed Job re-alerted hourly forever under `failedJobsHistoryLimit` alone; the window ≈ one schedule period and run logs persist in O2 `k8s_logs`. The history limits remain as upper bounds.
+- **Every writer to the `backups` bucket owns a distinct top-level prefix, and nothing but velero writes under `velero/`**: velero's BSL validation (`IsValid`) rejects any directory under the BSL root it doesn't own. A foreign top-level dir marks the BSL `Unavailable`, and every backup then lands `FailedValidation` (`velero_bsl_unavailable` and `velero_backup_failed`'s validation arm fire). Velero owns `velero/` (BSL `objectStorage.prefix`), talos-backup owns `talos/` (`S3_PREFIX`).
+- **Delete backups with `velero backup delete --confirm`**, never `kubectl delete backup`: backup-sync resurrects the Backup CR from storage within minutes.
 
-- **Image is a SHA-suffixed tag (`v0.1.0-beta.3-10-gb9fd478`), not a beta release**: the tag boundary matters — every release tag through beta.3 PUTs virtual-host style (`backups.s3.cloud.test`); the path-style-for-custom-endpoints wiring only exists from upstream `b9fd478`. The virtual-host PUT hit the then-external front-door haproxy (now the unified `load` LB, cmdshift/platform#192) with an unmatched Host, which `set-dst`-no-oped into a self-recursion flood (25k conns, OOM 137 — the cluster-rebuild runbook's haproxy note).
-- **The job rides the wildcard registry mirror** — the image caches angos-side after the first pull; no build plumbing.
-- **age keypair is terraform-generated** (`age_secret_key` in the secrets module; provider `clementblaise/age`): the private key lives in tfstate only; the secrets server payload carries the public half (`AGE_RECIPIENT_PUBLIC_KEY` — the env-var name predates the pinned image's singular `AGE_X25519_PUBLIC_KEY`, mapped in the CronJob). Restore decrypt procedure: the runbook.
-- **S3 creds reuse the `backups-user` rustfs identity** (env-style payload `backups/talos-backup-s3-credentials`), scoped R/W/L/D to the `backups` bucket by the entrypoint.
-- **Machine-config prereqs live in `ctrl.tftpl.yaml`**: `kubernetesTalosAPIAccess.allowedRoles` carries `os:etcd:backup` and `allowedKubernetesNamespaces` lists `backups` (for SA-secret consumption, cmdshift/platform#94 — the list does NOT gate image pulls since Talos 1.13, cmdshift/platform#234). Editing that template = full rebuild (cmdshift/platform#140).
-- **The SA controller names the issued secret after the CR** (`talos-backup`), not `talos-backup-secrets` as the upstream sample shows — the CronJob mounts that name.
-- **The image has no prefix knob besides `S3_PREFIX`** (default: `CLUSTER_NAME`): the object key is `<S3_PREFIX>/<CLUSTER_NAME>-<ts>.snap.zst.age` — the cluster name folds into the filename under the prefix, not a nested dir.
-- **Endpoint, region, and cluster name are `${VAR}` tokens** (cmdshift/platform#191): `CUSTOM_S3_ENDPOINT` / `AWS_REGION` / `CLUSTER_NAME` in the CronJob are `${S3_ENDPOINT}` / `${AWS_REGION}` / `${CLUSTER_NAME}`, substituted by the `backups` Kustomization CR's `postBuild.substitute` (mechanism: [manifests/README.md Conventions](../../README.md)). Locally: `http://s3.cloud.test` / `local` / `local-test`.
-- **Endpoint stays `http://s3.cloud.test` locally** with the other cluster consumers (`:80` baseline, cmdshift/platform#131 migrates) — no CA mount needed while minio-go is on plain HTTP; a TLS migration must add the platform root CA to the job container's trust store.
-- **Restore is drilled** (cmdshift/platform#94 phase 2): full quorum loss → `talosctl bootstrap --recover-from` with a 24h-old rustfs artifact → 3 members rejoined, cluster re-converged. Procedure, container-mode landmines, and the post-restore checklist: the etcd-backups runbook. The quarterly re-drill is due and **deferred**: the cluster's topology has changed to a single ctrl node since the validated drill, and the live re-drill waits for a High-Availability homelab topology — the single-ctrl procedure adaptation is refreshed in the runbook (cmdshift/platform#238, cmdshift/platform#244).
-- **Container resources** (VPA recs, Off mode, post-snapshot): cpu 11m, mem 36Mi — an 88MiB etcd stream compresses+encrypts to 16MiB in ~40s.
+### Facts
 
-## Deliberately local-only settings
+- **Endpoints are per-cluster**: the BSL points at rustfs (`s3.cloud.test`, bucket `backups`) and the talos-backup CronJob's S3 scalars are `${VAR}` tokens; the cloud values are in [clusters/cloud/notes.md](../../clusters/cloud/notes.md).
 
-- **nodeAgent `privileged: true`** (`# remove in the cloud`) — node snapshots against docker volumes.
-- BSL points at rustfs (`s3.cloud.test`, bucket `backups`) — cloud resolves differently.
-- The CronJob's S3/region/cluster-name scalars are `${VAR}` tokens substituted per-cluster (see the talos-backup section above).
+## velero
 
-## Structural decisions
+### Traps
 
-- **Memory: the request covers the observed burst; the limit absorbs kopia spikes** (evidence at the value in `clusters/local/backups/velero-values.yaml`): the request is 448Mi ≈ observed burst 387Mi × 1.16 — the plain 7d-P99×1.2 rounding (384Mi) sits BELOW the burst, which is the eviction-risk driver; the limit stays 512Mi — deliberately NOT 1.5× of the request, because kopia repo-maintenance spikes OOM-killed the server at 1.5× (cmdshift/platform#20 trend data; verified across a full failure cycle). VPA target 488Mi is the recorded upper argument (cmdshift/platform#219).
-- **The `node-agent-config` configmap ships with the release in `backups/`, not `backups-config/`** — velero exits at startup if the flag's configmap is missing, and `backups-config` `dependsOn` backups, so keeping it in the config group was a circular wedge on fresh rebuilds (rebuilds are one-shot again since the move).
-- The data-mover PolicyException is extended to match the temporary hosting pods via the `velero.io/pod-volume-*` labels (their names derive from the PVB/PVR, no usable prefix). `require-graceful-termination` covers the movers: velero hardcodes `TerminationGracePeriodSeconds: 0`, no upstream knob (cmdshift/platform#111).
-- The `pvcs` schedule (03:00 daily, all namespaces, 72h TTL) takes its volume scope from the `volume-policy` resource-policies ConfigMap (`resourcePolicy` on the Schedule template): skip emptyDir/ephemeral scratch and the rebuildable openobserve PVC (by `pvcLabels`), fs-backup `local-path`/`local-path-immediate` PVCs. Unmatched volumes fall back to FSB via `defaultVolumesToFsBackup: true` — loud (errors/warnings), not silent — a deliberate deviation from upstream's "don't mix" advice (cmdshift/platform#238). PVCs ride the `defaultVolumeType: local` StorageClass annotation — **FSB silently skips hostPath PVs**, so a hostPath regression shows up as PodVolumeBackups going empty, not as an error.
-- **The volume policy outranks pod annotations**: an `fs-backup` rule re-includes volumes a pod lists in `backup.velero.io/backup-volumes-excludes`, and the first matching rule wins — skip rules go first. Never put `csi` in a `volumeTypes` skip list: the type also matches CSI-backed PVs (cmdshift/platform#238).
-- **The policy ConfigMap lives with the Schedule in `backups-config`** (cluster overlay, one whole policy per cluster under the same name, like the BSL): velero reads it per Backup at validation time — missing/invalid ⇒ that Backup is `FailedValidation`, not a startup crash — so the `node-agent-config` placement reason doesn't apply. It must never move to a group that applies later than the Schedule (cmdshift/platform#238).
-- **No node-agent on the control plane**: ctrl-node pod volumes are out of backup scope by policy — the emptyDir skip rule keeps them from being attempted (cmdshift/platform#238).
-- **Retention keeps at most 3 backup generations live**: the 72h TTL on the daily 03:00 schedule bounds each backup's lifetime to 3 days, so no more than 3 generations coexist (cmdshift/platform#109).
-- **On arm64, velero 1.18.x runs a kopia list cache that never expires** (velero-io/velero#10614; fixed in ≥1.19.0 by velero-io/velero#10637, upgrade tracked in cmdshift/platform#244). As a result, expired-backup deletions eventually fail with `BLOB not found` or silently orphan kopia snapshots, while every BackupRepository stays `Ready`. The signal is `velero_backup_deletion_failed`, and the check is `kopia_verify` (runbook `velero-backups.md`). Until 1.19 GA the policy is accept + detect + track: a one-off human-approved server restart, then `velero backup delete --confirm` within minutes, and no scheduled restart. The 69 orphaned snapshots and the reset of the six dormant post-volume-policy repos are tracked in cmdshift/platform#244. The `kopia_verify` image pin follows the kopia `replace` line in velero's `go.mod` (cmdshift/platform#240).
+- **`node-agent-config` ships in `backups/`, not `backups-config/`**: velero exits at startup if the ConfigMap named by `--node-agent-configmap` is missing, and `backups-config` dependsOn `backups`, so in the config group it is a circular wedge on fresh rebuilds.
+- **FSB silently skips hostPath PVs**: PVCs back up only as `local` PVs (the `defaultVolumeType: local` StorageClass annotation, [storage-config](../storage-config/README.md)). A hostPath regression shows as PodVolumeBackups going empty, not as an error.
+- **arm64 kopia list cache never expires on velero 1.18.x** (velero-io/velero#10614; fixed in ≥1.19.0 by velero-io/velero#10637): expired-backup deletions eventually fail with `BLOB not found` or silently orphan kopia snapshots, while every BackupRepository stays `Ready`. Signal: `velero_backup_deletion_failed`; check: `kopia_verify`. Policy on 1.18: accept and detect; on a failure, one human-approved server restart, then `velero backup delete --confirm` within minutes; no scheduled restart. Orphaned snapshots persist until a repo reset (runbook: "Resetting a kopia repo").
+- **`kopia_verify`'s image pin follows the kopia `replace` line in velero's `go.mod`**; re-check it on every velero bump.
+- **Data movers**: the data-mover PolicyException matches the temporary hosting pods by the `velero.io/pod-volume-*` labels (their names derive from the PVB/PVR, with no usable prefix). Velero hardcodes `TerminationGracePeriodSeconds: 0` on them with no upstream knob, so the exception also covers `require-graceful-termination`.
 
-## velero-values evidence (`clusters/local/backups/velero-values.yaml`)
+### Facts
 
-- velero server: request 448Mi = observed burst 387×1.16 (7d P99 309Mi; instant 387→154Mi within 15min — bursty); limit 512 = spike absorption — OOMKilled at 132Mi at 1.5× during kopia repo prep (see the sizing decision above).
-- node-agent: busiest node-agent 51Mi steady — 88Mi = observed × 1.2.
-- velero server metrics `enabled` — :8085, the metrics collector scrapes the metrics service.
-- JSON logging: platform convention.
-- The plugin init container's `containerSecurityContext` carries the roFS/caps deviations (chart exposes container-level SC only there — see the maintenance-Job section).
+- **nodeAgent `privileged: true`** is local-only: node snapshots against docker volumes (cloud action in the cloud notes). The node-agent runs on the work nodes only; ctrl-node pod volumes are out of backup scope.
+- **`--node-agent-configmap=node-agent-config`** sizes the data-mover pods: 50m/1000m CPU, 256Mi/512Mi memory.
+- **Metrics** `enabled` (:8085; the collector scrapes the metrics Service); `logFormat: json` (platform convention).
 
-## Kopia repo-maintenance Jobs (fix-first, no PolicyException)
+## velero maintenance jobs
 
-Velero's server builds the maintenance-job pod spec internally (`pkg/repository/maintenance` buildJob) with no securityContext or resources of its own — every Job it created was denied by kyverno admission, silently (the velero PolicyException doesn't cover these Jobs; only ~5m Warning events betrayed it). Fixed at the source in `velero-values.yaml` (cmdshift/platform#109):
+### Traps
 
-- **v1.18 maintenance-job pods copy the velero deployment's pod- and container-level securityContext**, so `podSecurityContext` (runAsNonRoot, `runAsUser: 1002`, seccomp RuntimeDefault) + `containerSecurityContext` (APE false, caps drop ALL, seccomp) harden the velero deployment AND the maintenance Jobs at once.
-- **Container-level hardening is only reachable on the plugin init container** — the chart exposes `securityContext` (container-level) exclusively for that container; for the velero server itself only pod-level SC is settable via values, and the chart's `runAsUser: 0` there is deliberate (the node-agent needs root). The C-0016/C-0046 deviations (roFS, caps) therefore land on the init container's `containerSecurityContext` — accepted hardening baseline, the node-agent root is a PolicyException-covered deviation.
-- **`runAsUser: 1002` is image-derived and must be re-resolved if the velero image bumps its base/user**: the v1.18.1 image (paketobuildpacks/run-jammy-tiny base) declares USER `cnb`, which is non-numeric — kubelet rejects bare `runAsNonRoot: true` against a bare username ("container's runtime user not verifiable", same trap as the removed thanos-ruler `USER "nobody"` precedent). `cnb` = uid 1002/gid 1000 in the image's `/etc/passwd`; the image has no shell/coreutils, so `kubectl exec id/cat` both fail — use `docker create` + `docker export` to read it.
-- **Resources come from `podResources`** under `configuration.repositoryMaintenanceJob.repositoryConfigData.global` (the repo-maintenance ConfigMap), sized like the data-mover pods (cpu 50m/1000m, mem 256Mi/512Mi) — the Jobs default BestEffort and `require-resource-limits` denies that.
-- The chart renders pod-level securityContext into its CRD-upgrade hook jobs too — pod SC stays pod-legal fields only (`allowPrivilegeEscalation`/`capabilities` are container-only and live in `containerSecurityContext`).
+- **Velero builds the kopia maintenance-job pod spec internally** (`pkg/repository/maintenance` buildJob) with no securityContext or resources of its own, and kyverno denies such Jobs silently: the velero PolicyException doesn't cover them, and only Warning events every ~5m show it. The hardening lives in `velero-values.yaml` instead of an exception.
+- **`runAsUser: 1002` is image-derived**: the image (paketobuildpacks/run-jammy-tiny base) declares USER `cnb`, and kubelet rejects bare `runAsNonRoot: true` against a non-numeric user (`container's runtime user not verifiable`). `cnb` is uid 1002/gid 1000 in the image's `/etc/passwd`. Re-resolve it when the image changes base or user; the image has no shell or coreutils, so read it with `docker create` + `docker export`, not `kubectl exec`.
+- **Pod SC stays pod-legal**: the chart renders the pod-level securityContext into its CRD-upgrade hook Jobs too, so `allowPrivilegeEscalation` and `capabilities` (container-only fields) live in `containerSecurityContext`.
 
-## Deleting backups
+### Facts
 
-Always `velero backup delete --confirm`, never `kubectl delete backup` — backup-sync resurrects the Backup CR from storage within minutes (the `velero-ops` skill).
+- **v1.18 maintenance-job pods copy the velero Deployment's pod and container securityContext**, so `podSecurityContext` (`runAsNonRoot`, `runAsUser: 1002`, seccomp RuntimeDefault) + `containerSecurityContext` (APE false, caps drop ALL, seccomp) harden the server and the Jobs at once.
+- **Plugin init container** (`velero-plugin-for-aws`): sets its own `securityContext` (APE false, caps drop ALL). The node-agent keeps the chart's root (`runAsUser: 0`) on purpose; that root is the PolicyException-covered deviation.
+- **Resources** come from `configuration.repositoryMaintenanceJob.repositoryConfigData.global.podResources` (cpu 50m/1000m, mem 256Mi/512Mi, like the data movers): the Jobs default to BestEffort, which `require-resource-limits` denies. `keepLatestMaintenanceJobs: 3`.
+
+## velero sizing
+
+### Sizing
+
+- **Server**: request 448Mi = observed burst 387Mi × 1.16 (7d P99 309Mi; an instant 387→154Mi within 15min, so bursty). P99 × 1.2 (384Mi) sits below the burst, which is the eviction-risk driver. The 512Mi limit absorbs kopia repo-maintenance spikes and is deliberately not 1.5×: a 1.5× limit (132Mi) OOM-killed the server during kopia repo prep, verified across a full failure cycle. VPA target 488Mi is the recorded upper bound.
+- **node-agent**: busiest node-agent 51Mi steady; 88Mi = observed × 1.2.
+- **No VPA for talos-backup**: VPA `targetRef` supports pod controllers only, so the recommender never emits for a CronJob ([autoscaling](../autoscaling/README.md)).
+
+## talos-backup
+
+### Traps
+
+- **Explicit `S3_PREFIX: talos`**: without it the image derives the key from `CLUSTER_NAME` and PUTs at the bucket root, which breaks velero's BSL validation (the prefix rule above). `S3_PREFIX` is the image's only path knob; the object key is `<S3_PREFIX>/<CLUSTER_NAME>-<ts>.snap.zst.age`.
+- **The image tag must carry upstream `b9fd478`** (path-style for custom endpoints), hence the SHA-suffixed `v0.1.0-beta.3-10-gb9fd478`. Every release tag through beta.3 PUTs virtual-host style (`backups.s3.cloud.test`), which the companion LB can't route: an unmatched Host self-recursed the haproxy into an OOM (25k conns, exit 137).
+- **Machine-config prereqs live in `cluster/local/nodes/templates/ctrl.tftpl.yaml`**: `kubernetesTalosAPIAccess.allowedRoles` carries `os:etcd:backup` and `allowedKubernetesNamespaces` lists `backups` (for SA-secret consumption; the list doesn't gate image pulls). Editing that template means a full rebuild.
+- **The SA controller names the issued secret after the CR** (`talos-backup`), not `talos-backup-secrets` as the upstream sample shows; the CronJob mounts that name.
+
+### Facts
+
+- **Shape**: CronJob 04:00 daily (after velero's 03:00; the pipelines stay independent): `talosctl etcd snapshot` via a Talos `ServiceAccount` CR (`os:etcd:backup`), zstd, age-encrypted, pushed to rustfs `backups/talos/`. The image rides the wildcard registry mirror.
+- **Jobs age out 24h after finishing** (`ttlSecondsAfterFinished: 86400`): `job_failed` is a level signal, so a retained failed Job re-alerts hourly. Run logs persist in O2 `k8s_logs`; the history limits stay as upper bounds.
+- **age keypair** is terraform-generated (`age_secret_key`, secrets module, provider `clementblaise/age`); the private key lives in tfstate only. The secrets-server payload carries the public half as `AGE_RECIPIENT_PUBLIC_KEY`, mapped onto the image's `AGE_X25519_PUBLIC_KEY`.
+- **S3 creds** reuse the `backups-user` rustfs identity (payload `backups/talos-backup-s3-credentials`), scoped R/W/L/D to the `backups` bucket.
+- **Tokens**: `CUSTOM_S3_ENDPOINT` / `AWS_REGION` / `CLUSTER_NAME` are `${S3_ENDPOINT}` / `${AWS_REGION}` / `${CLUSTER_NAME}`, substituted by the `backups` Kustomization CR (`## ${VAR} tokens` in [manifests/README.md](../../README.md)); locally `http://s3.cloud.test` / `local` / `local-test`. Plain HTTP needs no CA mount; a TLS endpoint needs the platform root CA in the container's trust store.
+- **Restore is drilled**: full quorum loss → `talosctl bootstrap --recover-from` with a 24h-old artifact → members rejoined, cluster re-converged (procedure and landmines: the etcd-backups runbook). The drill ran on a 3-ctrl topology; the cluster runs one ctrl node, so the live re-drill waits for an HA topology, and the runbook carries the single-ctrl adaptation.
+
+### Sizing
+
+- Observed post-snapshot usage: 11m CPU, 36Mi; an 88MiB etcd stream compresses and encrypts to 16MiB in ~40s. Requests stay at 50m/64Mi (job convention), limits 500m/256Mi.

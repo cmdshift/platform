@@ -14,7 +14,7 @@ rustfs object remove main/backups/<key>
 
 Without the wrapper (bare environment): `docker exec storage-cloud-test sh -c 'rc alias set main http://localhost:9000 rustfsadmin rustfsadmin && rc <command>'`
 
-## CLI quirks (learned the hard way)
+## CLI quirks
 
 - `rc rm --recursive` **silently removes nothing** — exits 0, reports success. Use `rc object remove <key>` per object, or `rc mirror --remove` for bulk
 - `rc ls` only shows a prefix's contents with **`--recursive`**
@@ -26,7 +26,7 @@ Buckets, users, and policies are auto-provisioned by the container entrypoint fr
 - bucket `<name>`, user `<name>-user` (password `password`), scoped R/W/L/D policy per bucket
 - **every step is idempotent** — the entrypoint tolerates already-existing buckets/users/policies, so a container recreate against the persistent `platform-storage-data` volume is non-destructive (provisioning only adds what's missing)
 - **changing the list recreates the container** — data persists on the volume; newly added buckets get provisioned on boot, but removing a bucket from the list does NOT delete its data (orphan it — clean up manually with `rc`)
-- current buckets: `flux` (the gitops source), `backups` (velero)
+- current buckets: `flux` (the gitops source), `backups` (velero), `openobserve`
 
 ## The data volume
 
@@ -36,8 +36,6 @@ Buckets, users, and policies are auto-provisioned by the container entrypoint fr
 ## The flux bucket
 
 Written **only** by the sync container (`rc mirror --overwrite --remove` from the bind-mounted `manifests/` tree). If its contents look wrong or stale, don't edit the bucket — fix the local files (or restart the sync container for a full re-mirror: see [pipeline-wedged.md](pipeline-wedged.md)).
-
-Notable object: `bundle.yaml` (rendered CRDs + manager for the thanos-operator kustomization, ~2.5MB — historical; the operator was removed with the LGTM migration, cmdshift/platform#128).
 
 ## Verify bucket contents
 

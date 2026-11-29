@@ -1,32 +1,113 @@
 # security-config
 
-TracingPolicies + the namespace ResourceQuota for the [security](../security/README.md) group. The deep trap narratives (flip mechanics, probe ritual, kill-event visibility, kernel intel) live in the [security README](../security/README.md) — this README carries the per-policy scope table that used to be header comments on each file.
+TracingPolicies, the namespace ResourceQuota, and the VPAs for the [security](../security/README.md) group. Policy mechanics (podSelector, CRD shapes, probe and collateral check, kill-event visibility, kernel checks) are in the security README; this file holds each policy's scope and rationale.
 
-## ResourceQuota
+## security-config
 
-`ResourceQuota/compute` (namespace `security`): limits.cpu 12 sits above the tetragon daemons' limits sum (1100m × 3 nodes + operator 500m = 3800m) so one rollout overlap doesn't block (surge fit: 4300m of 12000; cmdshift/platform#93, re-audited cmdshift/platform#186). trivy moved to `scanning/` — this quota is tetragon-only now. cmdshift/platform#219 re-audit: request sum 1840Mi (tetragon 576Mi × 3 + export-stdout 16Mi × 3 + operator 64Mi), limits sum 2912Mi (864Mi × 3 + 64Mi × 3 + 128Mi); the 3800m limits.cpu surge fit holds (agent CPU limits untouched) — 11Gi/14Gi still holds wide (cmdshift/platform#219).
+### Traps
 
-## TracingPolicy table (policy | namespace target | scoping label | why it exists)
+- **Unregistered TracingPolicy files never deploy**: `kustomization.yaml` lists every resource explicitly, and an unlisted policy silently never reaches the cluster. `kustomization_audit` FAILs it.
+- **A policy retires by deleting its file** (`prune: true`); there is no health gate (TracingPolicies are conditionless). Kustomization knobs: [security README](../security/README.md) `## security`.
 
-| policy | target | scoping label (selector ANDs — sibling policies for disjoint sets) | why |
-|---|---|---|---|
-| `exec-inventory` | cluster-wide, all pods (`matchLabels: {}`) | none — the unfiltered stream is the point | phase 3 (cmdshift/platform#60): exec inventory, no binary filter — the evidence base for phase-4 deny-list widening (allowlist-by-absence); monitor_only; enforcement is per-namespace in the exec-deny-list-* policies |
-| `kernel-modules` | cluster-wide | — | stage-2 flip 1, **enforce** (cmdshift/platform#28): Override(EACCES) on auto-load requests (every Go runtime probes missing modules), Sigkill on real loads; burn-in: 327 events/~6h, all benign |
-| `sensitive-host-paths` | cluster-wide, pod-ns filtered | — | file-integrity **enforcement** on `/var/lib/etcd` + `/run/containerd/containerd.sock` (cmdshift/platform#60 phase 5); 7-day monitor burn-in was EMPTY (paths touched only by host-ns processes) — arms a policy that cannot fire from flux-managed workloads; defense-in-depth. Override(EACCES), not Sigkill (would kill interpreters mid-open) |
-| `privileges-raise` | cluster-wide, pod-ns filtered | — | pod-side privilege-escalation attempts (setuid/setgid/capset/userns), adapted from the tetragon policylibrary; monitor_only; needs `enableProcessCred`; **policy-level podSelector required** — the per-hook Pid NotIn host_ns filter let runc through live |
-| `bpf-activity` | cluster-wide | — | audit of BPF subsystem interactions (program loads, perf_event, bpffs, map creation); monitor_only; expected actors cilium + tetragon only; `security_bpf_map_alloc` needs `ignore.callNotFound` (renamed in Linux 6.9 — verified in kallsyms). Kprobe arg types must match the BTF-declared type or every agent load logs a pre-validation warning (cmdshift/platform#204) — and the CRD enum spells the unsigned-long type `ulong`, not `unsigned long` (cr_validate catches it) |
-| `exec-deny-list-flux-system` | flux-system | pod `app` label (add future flux controllers to the list or they're out of scope) | stage-2 flip 2, **enforce** (cmdshift/platform#28) — the anchor policy for the sibling deny-lists |
-| `exec-deny-list-policies` | policies | chart's release instance label (unique cluster-wide) | stage-2 flip 2 sibling (cmdshift/platform#28) |
-| `exec-deny-list-secrets` | secrets | chart's release instance label | stage-2 flip 2 sibling (cmdshift/platform#28) |
-| `exec-deny-list-access` | access (oauth2-proxy) | chart's release instance label | phase-4 wave 1 (cmdshift/platform#60) |
-| `exec-deny-list-certificates` | certificates (cert-manager) | chart's release instance label | phase-4 wave 1 (cmdshift/platform#60) |
-| `exec-deny-list-datastores` | datastores (cnpg, valkey operators) | charts' release instance labels | phase-4 wave 1 (cmdshift/platform#60). Strimzi deliberately excluded (cmdshift/platform#166): its entrypoint execs `env→bash→script` with no values knob for the chain — enforcement kills every startup, and tetragon selectors can't exempt one binary; admission layer + exec-inventory carry the coverage. Future strimzi-managed pods (entity operator, brokers) are out of scope by the same route |
-| `exec-deny-list-security` | security (tetragon agent + operator) | chart's release instance labels | phase-4 wave 1 (cmdshift/platform#60); trivy moved to scanning/ |
-| `exec-deny-list-observability` | observability (openobserve) | release instance label — future release workloads must be added to the values list | phase-4 wave 1 (cmdshift/platform#60) |
-| `exec-deny-list-backups` | backups (velero controller + node-agent DS) | release instance label | phase-4 wave 1 (cmdshift/platform#60); split from its siblings because k8s LabelSelectors AND their terms — a pod can't match "velero OR kopia-job OR talos-backup" in one selector |
-| `exec-deny-list-backups-jobs` | backups, kopia repo-maintenance Jobs | `velero.io/repo-name` only (no instance label — velero generates them) | phase-4 wave 1 (cmdshift/platform#60); separate policy for the AND-terms reason above |
-| `exec-deny-list-backups-talos` | backups, talos-backup cronjob | standalone label set | phase-4 wave 1 (cmdshift/platform#60); separate policy for the AND-terms reason above |
-| `exec-deny-list-scanning` | scanning (trivy-operator, trivy-server) | charts' release instance labels | phase-4 wave 1 (cmdshift/platform#60); trivy moved out of security/ so tetragon bootstraps early (rebuild ordering). Scan Jobs exec `/bin/sh -c` legitimately but carry only `managed-by=trivy-operator` (no instance label), so they're out of scope here — the kyverno backstop carries the matching PolicyException |
-| `exec-deny-list-storage` | storage (local-path-provisioner) | chart's release instance label | phase-4 wave 1 (cmdshift/platform#60). The on-demand helper pods exec `/bin/sh /script/setup` legitimately and carry the same instance label (inherited from the helperPod template) — the selector can't scope them out, so `allow-local-path-helper-pod` covers the admission layer and the helper's shell exec is accepted collateral here ([storage/README.md](../storage/README.md)); unscoped execs (debug shells) are still killed |
+### Facts
 
-Enforcement/monitor status and flip history: [security README](../security/README.md). `kube-system` and `objects` are excluded from the deny-list set (host-ns statics; seaweed's hardcoded `/bin/sh -ec` entrypoint — the CRD has no command override; seaweed removed since).
+- **Ordering**: dependsOn `security` (the TracingPolicy CRDs are operator-managed, so CRs reconcile after the operator) and `autoscaling` (VPA CRDs).
+- **Modes**: `exec-inventory`, `privileges-raise`, and `bpf-activity` only observe (Post actions or none, no `policy-mode` option); `kernel-modules`, `sensitive-host-paths`, and the 13 `exec-deny-list-*` policies carry `policy-mode: enforce`.
+- **Alerts**: `tetragon_enforcement_kill` covers `kernel-modules|exec-deny-list-.*|sensitive-host-paths`; `tetragon_tracingpolicy_load_failed` covers load errors ([observability-config README](../observability-config/README.md)).
+
+## quotas
+
+### Facts
+
+- **`ResourceQuota/compute`** (namespace `security`, tetragon only): requests 1 CPU / 11Gi, limits 12 CPU / 14Gi, 20 pods.
+
+### Sizing
+
+- Request sum 1798Mi (agent 576Mi × 3 nodes + export-stdout 16Mi × 3 + operator 22Mi); limits sum 2817Mi (864Mi × 3 + 64Mi × 3 + 33Mi). Live quota `used` matches.
+- limits.cpu 12 sits above the daemons' sum (agent + export-stdout 1100m × 3 + operator 500m = 3800m) so one rollout overlap fits (surge 4300m of 12000m). 11Gi/14Gi memory holds wide.
+
+## vertical-pod-autoscalers
+
+### Facts
+
+- `tetragon` and `tetragon-operator`, both `updateMode: "Off"` (recommendations only). Policy: [autoscaling README](../autoscaling/README.md).
+
+## exec-inventory
+
+### Facts
+
+- **Unfiltered `security_bprm_check` monitor over all pods** (`podSelector: matchLabels: {}`): no binary filter, no rateLimit, no `spec.options` (monitor is the CRD default).
+- **It is the evidence base for deny-list widening**: legit binaries become the allowlist by absence. A deny-class binary (the `deny-shell-entrypoint` list) that never appears in a namespace's stream is safe to kill there. Review the namespace with `exec_inventory [duration]` before widening; the stream undercounts entrypoint execs ([security README](../security/README.md) `## tetragon events`).
+
+## kernel-modules
+
+### Facts
+
+- **Enforce**: Override(EACCES) on `security_kernel_module_request`, because every Go runtime's first `socket()` probes missing modules and a Sigkill would kill arbitrary controllers. Sigkill on real loads (`do_init_module`, `security_kernel_read_file` with READING_MODULE). Talos denies `CAP_SYS_MODULE` to containers, so the Sigkill path is armed but unreachable from pods.
+- Burn-in before the flip: 327 events in ~6h, all benign. The Override attach needs the agent's `disable-kprobe-multi` ([security README](../security/README.md) `## tetragon kernel`).
+
+## sensitive-host-paths
+
+### Traps
+
+- **The probe ritual does not apply**: a probe pod can't open these paths without already being malicious. Verify at load (enforce mode on every agent, NENFORCE baseline 0) plus the collateral check (no 137s, no `tetragon_enforcement_kill` over the watch).
+
+### Facts
+
+- **Enforce, Override(EACCES), not Sigkill** (a kill would take interpreters down mid-open), pod-ns filtered, on `/var/lib/etcd` (Prefix) and `/run/containerd/containerd.sock` (Equal).
+- **Defense-in-depth, not a live-kill guarantee**: the 7-day monitor burn-in was structurally empty (zero kprobe events, per-agent NPOST=0, no metric series) because only host-ns processes (etcd, kubelet, containerd) touch the paths.
+- **Widening** the path list (velero file-system backup, local-path, bpf paths) needs a carve-out analysis first.
+
+## privileges-raise
+
+### Facts
+
+- **Monitor**: pod-side privilege-escalation attempts (setuid/setgid/capset/userns), adapted from the tetragon policylibrary. Needs `enableProcessCred` in the agent values. It is the case that proved the policy-level podSelector requirement: the per-hook `Pid NotIn host_ns` filter let runc through live.
+
+## bpf-activity
+
+### Traps
+
+- **No podSelector**: it is cluster-wide over all processes, so by the export-sink trap its events reach tetra gRPC only, not O2 ([security README](../security/README.md) `## tetragon policies`).
+- **Arg types must match the BTF-declared type** or every agent load logs a pre-validation warning; the CRD enum spells the unsigned-long type `ulong`, not `unsigned long` (`cr_validate` catches it).
+
+### Facts
+
+- **Monitor**: BPF program loads, perf_event, bpffs, map creation; expected actors are cilium and tetragon only. `security_bpf_map_alloc` (before Linux 6.9) and `security_bpf_map_create` (6.9+) both carry `ignore.callNotFound`, since one is always missing.
+
+## exec-deny-list
+
+### Traps
+
+- **Lockstep with admission**: the binary list (shells, interpreters, net/exec tools, `/bin/busybox` + `/usr/bin/busybox`) is verbatim `deny-shell-entrypoint`'s. Change both in the same edit ([policies README](../policies/README.md)).
+- **A new workload in a deny-listed namespace is out of scope until its label joins the selector values** (flux controllers by `app`, the rest by release instance label). Check the scope table when adding a release.
+- **strimzi-kafka-operator is deliberately absent** from `exec-deny-list-datastores`: its entrypoint execs `env → bash → script` with no values knob, so enforcement would kill every startup, and a selector can't exempt one binary. The admission layer and exec-inventory carry its coverage; strimzi-managed pods (entity operator, brokers) are out of scope the same way.
+- **Accepted collateral, storage**: local-path helper pods exec `/bin/sh /script/setup` and inherit the provisioner's instance label, so this policy kills a helper's shell exec; admission is covered by `allow-local-path-helper-pod` ([storage README](../storage/README.md)). Unscoped execs (debug shells) are still killed.
+- **Out of scope, scanning**: trivy scan Jobs exec `/bin/sh -c` legitimately and carry only `managed-by=trivy-operator`; `allow-trivy-scan-jobs` is their admission exception.
+
+### Facts
+
+- **Enforce, Sigkill on `security_bprm_check`**, one policy per namespace or disjoint label group. `kube-system` is excluded (host-ns static pods).
+- **flux-system, policies, secrets went straight to enforce on static evidence**: every container runs its image entrypoint directly, there are no CronJobs, and the bootstrap "hooks" are annotations, not Jobs, so nothing legit execs a shell at steady state or rebuild.
+
+## exec-deny-list scopes
+
+### Facts
+
+| policy | pods in scope | selector |
+|---|---|---|
+| `exec-deny-list-flux-system` | helm/kustomize/notification/source controllers | `app` In (add future controllers) |
+| `exec-deny-list-policies` | kyverno | instance `kyverno` |
+| `exec-deny-list-secrets` | external-secrets | instance `external-secrets` |
+| `exec-deny-list-access` | hubble-auth-proxy (openobserve-auth-proxy is not listed) | instance In `hubble-auth-proxy` |
+| `exec-deny-list-certificates` | cert-manager | instance `cert-manager` |
+| `exec-deny-list-datastores` | cnpg and valkey operators | instance In `cloudnative-pg`, `valkey-operator` |
+| `exec-deny-list-security` | tetragon agent + operator | instance In `tetragon`, `tetragon-operator` |
+| `exec-deny-list-observability` | openobserve, the collectors | instance In `openobserve`, `openobserve-collector` |
+| `exec-deny-list-backups` | velero controller + node-agent | instance `velero` |
+| `exec-deny-list-backups-jobs` | kopia repo-maintenance Jobs | `velero.io/repo-name` Exists (velero-generated, no instance label) |
+| `exec-deny-list-backups-talos` | talos-backup CronJob | name `talos-backup` |
+| `exec-deny-list-scanning` | trivy-operator, trivy-server | instance In `trivy-operator`, `trivy-server` |
+| `exec-deny-list-storage` | local-path-provisioner + its helper pods | instance `local-path-provisioner` |
+
+- The three backups policies are separate because selector terms AND: no pod carries velero, kopia-job, and talos-backup labels at once.

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # List agent scratch under .agents/temp with size + age, flag what is stale,
-# and (only with --delete) remove the flagged entries.
+# and (only with --delete) remove the flagged entries. Run it when a branch
+# wraps up or .agents/temp grows.
 #   temp_prune                    # dry run: table + summary, nothing removed
 #   temp_prune --days 30          # age threshold in days (default 14)
 #   temp_prune --keep 231         # never flag issue 231's entries (repeatable)
@@ -9,18 +10,24 @@
 #   temp_prune --delete           # remove the FLAG rows of this same run
 # Entries: every top-level entry, plus the children of plans/, issues/ and
 # cache/. Never listed or removed: dotfiles (.gitignore), the plans/
-# issues/ cache/ dirs themselves, *.forward lock files, *.o2.auth caches,
-# and the issue-state cache (cache/temp_prune.issue-state.tsv).
+# issues/ cache/ dirs themselves, *.forward lock files (deleting one orphans
+# a live port-forward; prometheus_query --stop / log_query --stop own them),
+# *.o2.auth caches, and the issue-state cache (cache/temp_prune.issue-state.tsv).
 # Issue-numbered entries (name starts with <N> then - _ . or end: 230-s1,
 # 206/, issues/230.md, plans/230-agent-audit.md) are judged ONLY by the
-# issue's state on cmdshift/platform via gh: CLOSED -> FLAG, OPEN or
-# unknown -> keep. Protected issues are never flagged: --keep N, digits in
-# the current branch name, and any issues/<N>*.md whose "Branch:" line
-# names the current branch. Other entries -> FLAG when older than --days
+# issue's state on cmdshift/platform via gh, never by age (age-flagging an
+# OPEN issue's scratch would delete live ledgers and plans): CLOSED -> FLAG,
+# OPEN or unknown (gh missing, offline, or failing) -> keep, so gh trouble
+# never widens a deletion. Protected issues are never flagged: --keep N,
+# digits in the current branch name, and any issues/<N>*.md whose "Branch:"
+# line names the current branch (branch names often carry no issue number).
+# Other entries -> FLAG when older than --days
 # (files by mtime; dirs by their own mtime AND no descendant modified since).
 # gh states are cached for a day in cache/temp_prune.issue-state.tsv.
-# Symlinks are never followed: a symlink entry is listed and removed as a
-# link. --delete removes only paths that resolve inside the root.
+# Safety lives in this script, not in the permissions (opencode.jsonc doesn't
+# deny rm): --root is confined to .agents/temp, symlinks are never followed
+# (a symlink entry is listed and removed as a link), and --delete removes
+# only paths that resolve inside the root.
 # Exit 0 = listed (and deleted, with --delete), 1 = a removal failed or was
 # refused, 2 = usage error.
 

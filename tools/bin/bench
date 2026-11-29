@@ -3,10 +3,14 @@
 # collecting logs to a timestamped directory, then removing the scaffolding.
 #   bench [--benchmark cis-1.12] [--image aquasec/kube-bench:v0.16.0]
 #         [--keep] [--timeout 720]
+# Runs ~3-5 min: launch it in the background, and don't edit this script
+# while a run executes (bash reads it incrementally). Logs:
+# .agents/temp/bench-<ts>/{ctrl,workers}.log. --keep leaves the scaffold up
+# and prints the cleanup command.
 # Four admission/policy layers block the scan pods; all are handled
 # IMPERATIVELY here (applied for the run, deleted after) — deliberately NOT
 # committed as manifests, so the cluster's policy posture stays minimal
-# (cilium_test pattern). Method + full triage ledger:
+# (cilium_test pattern). Method + full FAIL/WARN triage ledger:
 # manifests/bases/security/README.md ("kube-bench").
 #   1. kyverno ValidatingPolicies — temp PolicyException in the `policies` ns
 #      (root + hostPath + hostPID are the scan's job; everything else stays
@@ -15,7 +19,10 @@
 #   3. cilium default-deny CCNP (egress, cluster-wide) — temp CNP: kube-dns
 #      :53 + kube-apiserver entity (image pulls are node-side, bypass pod egress)
 #   4. admin kubeconfig — temp Secret created from $KUBECONFIG (never stored
-#      anywhere else); kubectl audits + the podspec dump use it
+#      anywhere else); kubectl audits + the podspec dump use it. Its server
+#      is rewritten from the host-loopback LB endpoint
+#      (https://cmd.local.test:6443) to kubernetes.default.svc:443: in-pod,
+#      the host-loopback endpoint hits the pod's own loopback
 # Talos remaps baked into the Jobs (why lives in the notes entry):
 #   - kubelet config: host /etc/kubernetes/kubelet.yaml -> container
 #     /etc/kubernetes/kubelet-config.yaml (first path in the cfg's kubelet
@@ -28,8 +35,16 @@
 #     API into the manifests emptyDir so section 1 file checks read real specs
 #   - NO /var/lib/etcd mount: the kubelet rootfs is curated and doesn't
 #     include it (hostPath fails with "is not a directory" for a directory)
+# Benchmark pin: kube-bench releases lag k8s (cis-2.0 covers 1.34-1.35 but
+# ships in no released kube-bench; the cluster is 1.36.4, so cis-1.12).
+# Check kube-bench's docs/platforms.md when bumping either.
+# Failures: a Job pod failure aborts the wait immediately. A ctrl failure
+# usually means the admission exception wasn't picked up in time (the Job
+# apply retries 12×5s) or a kubeconfig/permission problem.
 # Exit codes: 0 scans completed (FAIL counts are scan OUTPUT, not errors);
-#             1 usage; 2 setup failed; 3 scans failed/timed out.
+#             1 usage; 2 setup failed (including namespace bench-scan still
+#             present from a previous --keep or still terminating);
+#             3 scans failed/timed out.
 
 set -euo pipefail
 

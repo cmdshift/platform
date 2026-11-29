@@ -1,36 +1,103 @@
 # observability-config
 
-Local-config overlay for the [observability](../observability/README.md) group: the two namespace quotas, the LimitRange, the VPA object, and the **openobserve-sync Job** — the GitOps path for O2 dashboards/alerts/destinations (restored as the successor to the removed o2-sync Job; mechanics below, cmdshift/platform#206).
+Local config for the [observability](../observability/README.md) group: two namespace quotas, the LimitRange, the VPAs, and the openobserve-sync Job, the GitOps path for O2 destinations, streams, dashboards, and alerts.
 
-## Decision tables
+## observability-config
 
-### quotas + limit-range
+### Facts
 
-| object | why | ref |
-|---|---|---|
-| `ResourceQuota/compute` (32 pods) | sized for the namespace pod set — shrank with the LGTM teardown (openobserve + collector replace loki/mimir/tempo/grafana/alloy/KSM/node-exporter). Realigned in cmdshift/platform#219 (openobserve 5120Mi→2Gi, gateway 256Mi→400Mi, agent 128Mi→144Mi, ksm 96Mi→48Mi): steady-state request sum ~2.9Gi (2928Mi), both quotas (10Gi requests.memory each) hold with ~70% headroom — re-verify the sums on any new workload in the namespace. Derivations: openobserve 7d P99 1562Mi × 1.2 = 1875Mi (VPA 1850Mi) → 2Gi; gateway 7d P99 329Mi × 1.2 = 395Mi (VPA 392Mi) → 400Mi, cpu live 5–16m (VPA 23m) → 25m; agent VPA 63m/138Mi, 7d per-pod P99 89–106Mi → 64m/144Mi; ksm 7d P99 35Mi × 1.2 = 42Mi (VPA 47Mi) → 48Mi, limit 144Mi keeps series-growth headroom (12h-era max 79Mi) | cmdshift/platform#171, cmdshift/platform#186, cmdshift/platform#219 |
-| `ResourceQuota/logging-compute` (32 pods) | was `ResourceQuota/compute` in the logging namespace — renamed on the cmdshift/platform#120 merge: two same-named quotas would double-charge every pod; both admit every pod here, so each must clear the FULL namespace pod set; kept in lockstep with `compute` (lockstep history: cmdshift/platform#83, cmdshift/platform#128, cmdshift/platform#146) — its 36 pod cap survived the cmdshift/platform#171 shrink and let the pair drift; converged to 32 on the re-audit (cmdshift/platform#186, effective cap was already 32) | cmdshift/platform#120 |
-| `LimitRange/compute-defaults` | quota admission fails any container lacking requests/limits — including PolicyException-exempt ones (wedged the (removed) thanos-ruler STS once, cmdshift/platform#111); these defaults fill that gap (sized from the config-reloader audit) | cmdshift/platform#111 |
-| Two quotas, never folded | two `ResourceQuota/compute` objects in one namespace would both charge every pod | cmdshift/platform#120 |
+- **Ordering**: the `observability-config` kustomization dependsOn `observability`, so the sync Job runs after openobserve is ingesting.
+- **Registration**: `kustomization.yaml` lists every resource explicitly, including `openobserve-sync/`.
 
-### VPA (openobserve.vertical-pod-autoscaler.yaml)
+## quotas
 
-All VPAs are **Off mode** — recommendations only, never mutation (cmdshift/platform#62). Rationale: [autoscaling README §VPA objects](../autoscaling/README.md).
+### Traps
 
-## openobserve-sync traps (cmdshift/platform#206)
+- **Two quotas, never folded or renamed to one name**: `ResourceQuota/compute` and `ResourceQuota/logging-compute` both admit every pod in the namespace, so each must clear the full pod set; keep them in lockstep. Two objects both named `compute` would double-charge every pod.
+- **Quota admission ignores PolicyExceptions**: kyverno skips exception-exempt containers, but quota admission fails any container without requests/limits. `LimitRange/compute-defaults` (`logging.limit-range.yaml`) fills that gap; mechanics in the [adding-a-workload runbook](../../../runbooks/local/adding-a-workload.md).
+- **A quota-exceeded ReplicaSet does not self-heal** when the quota is raised; annotate the stuck RS.
+- **Quota FailedCreate events are a workload-health signal**: a quota-exceeded workload shows fewer pods than desired with no errors in the metrics; scan `kubectl get events --field-selector reason=FailedCreate` when a workload is short pods.
 
-- **Re-run trigger is the configMapGenerator hash suffix** + `kustomize.toolkit.fluxcd.io/force: Enabled` on the Job: a completed Job is never re-run otherwise — any dashboard/alert/script/streams edit changes a CM name → Job deleted+recreated → sync re-runs (cmdshift/platform#171). **`dryrun_check` cannot validate a changed Job pod template** (field is immutable — kubectl server dry-run fails with "field is immutable"); the force annotation's delete+recreate IS the designed mechanism, so a dryrun_check immutable-Job failure on this Job is expected noise, not a gate failure (verified landing at flux_wait, cmdshift/platform#206).
-- **Dashboards grouped by domain into separate configMapGenerator entries** (script/streams/dashboards/destinations/alerts, plus `openobserve-sync-dashboards-overview` since cmdshift/platform#218) — each generated CM has its own ~256KB cap in the kustomize-controller dry-run (last-applied annotation, not the 1MiB data limit); `kubernetes-overview.json` alone (420KB) was dropped for it (cmdshift/platform#171) and now ships through its own `openobserve-sync-dashboards-overview` CM, mounted at a NESTED `/dashboards/overview` volumeMount — `sync.sh` enumerates dashboards with a recursive `find /dashboards`, so the second CM needed no script change (cmdshift/platform#218). Cap-math precedent from that landing: the minified overview (237,258 B) JSON-escapes to ≈260.6KB in the last-applied annotation vs the 262,144-byte cap — a marginal pass with ~1KB headroom held; `dryrun_check` (the server dry-run) is the authoritative verdict, not the byte estimate. Keep the split as the alert set and dashboard count grow.
-- **Dashboards are create-only by title: a Git edit to an EXISTING dashboard never propagates** (the sync skips on title, UI edits win). To make Git win: DELETE the dashboard via the O2 REST API (`DELETE /api/{org}/dashboards/{dashboard_id}` — take the id from the GET list by exact title) BEFORE the reconcile, so the CM-hash-retriggered Job finds the title absent and re-creates it from Git; dashboards are Git-owned metadata (disposable on pod churn), so the delete is safe (cmdshift/platform#217 — used to land the per-node `Kubernetes  / Nodes` revert).
-- **Alerts are create-only by name too**: `sync_alerts` skips an existing name, so a Git edit to an existing alert JSON never propagates — `DELETE /api/v2/default/alerts/{alert_id}` (id from the `{"list":[…]}` GET by exact name) **before** the edited JSON reaches the bucket (the sync container mirrors within seconds), then the CM-hash-retriggered Job re-creates it from Git and O2 evaluates it immediately. The sync stops at the first alert whose stream never appears (`exit 1`), so pre-check streams (cmdshift/platform#231).
-- **Streams that only materialize on their first event abort a rebuild's re-seed** (hit live): `kube_pod_container_status_waiting_reason` (CrashLoopBackOff), `kube_pod_container_status_terminated_reason` (OOMKilled), `kube_job_failed` (a failed Job must exist for ksm to emit it) and `velero_repo_maintenance_failure_total` (velero registers the counter only after the first maintenance failure) don't exist in a freshly rebuilt O2 — the sync Job creates alerts in glob order and dies with `404 Stream … not found` → BackoffLimitExceeded, leaving every later-alphabet alert absent and `observability-config`'s health check red. Fix: `streams/lazily-materialized-streams.json` seeds all four as 0-gauges (0 never matches a reason/reason-filtered alert). After any O2 PVC rebuild: expect the first post-rebuild sync Job run to surface any NEW missing stream the same way — add it to that seed file rather than hand-seeding in O2. Artifact-freshness reminder: `sync_wait` proves bucket parity, not the source artifact — `flux reconcile source bucket main` before `flux_wait` when a fix must land now (the second Job run failed on the stale artifact before the forced refresh).
-- **O2 dashboard JSON traps**: every panel query's `fields.stream` must be a non-null STRING — `"stream": null` fails the whole POST with 422 `invalid type: null, expected a string` (two Error'd Job pods before diagnosis, cmdshift/platform#206); pure-promql queries still name their primary metric there. GET-by-id returns a version-nested body — the dashboard lives under `.v5` (top-level `.title`/`.dashboardId` are null), while the list wraps in `{"dashboards":[…]}` (alerts use `{"list":[…]}`).
-- **The `Kubernetes / Events` dashboard + `k8s_events` seed (cmdshift/platform#218)**: the events dashboard joins the existing `openobserve-sync-dashboards` CM (12 files now); `streams/kubernetes-events.json` seeds the stream — a benign existence-gate (the stream is normally already live from the gateway collector, and the Job log shows `stream exists: k8s_events`), there for O2-rebuild recovery. **Events posture: the stream is fed by the gateway's real-time `events.k8s.io` watch — no historical backfill, events during gateway downtime are lost, watch starts at the current resource version** (mechanics: [observability README](../observability/README.md) gateway decision table). The stream's `severity` column carries the raw k8s event-type values `Normal`/`Warning`.
-- **The overview's two `_o2_service_graph`-referencing panels are DROPPED** (cmdshift/platform#218): "Custom Resource Definitions" (Panel_ID6551210) and "VPAs" (Panel_ID8517410) — no traces emitter exists (beyla removed) and a CRD-object watch is out of scope, so those panels would ghost regardless; the now-empty "Custom Resources" tab is dropped too, the "Extra" tab keeps its other 2 panels. The unrelated "CRDs" panel on the Overview tab (a kube_* metric counter) stays. Re-adapt only if a traces emitter (or a CRD-watch source for the dashboards) ever shows up.
-- **The Job runs after the group's workloads** — the sync Job curls the O2 API, so openobserve must be ingesting first; the `observability-config` kustomization dependsOn the observability group.
-- **Stream-manifest pattern**: each dashboard ships a `streams/<name>.json` — a JSON array of `{"stream": "<name>", "type": "metrics"|"logs"}`; the script existence-gates each entry via `GET streams?type=<type>` and seeds only the missing (metrics via `ingest/metrics/_json` value 0; logs via `/<stream>/_json`). **The `up` stream is never seeded** (no fake `up=1` rows). **Seed-value trap**: a timestamp gauge must never seed 0 — `velero_backup_last_successful_timestamp`'s entry carries `"seed": "now"` (current epoch; seed rows carry no schedule label so they can't match a selector).
-- **No ServiceAccount**: the old o2-sync SA was vestigial (`automountServiceAccountToken: false`, zero RBAC/NetworkPolicy refs) — the Job keeps `automountServiceAccountToken: false` but no SA; auth rides env from `secret/openobserve-credentials`.
-- **kyverno `deny-shell-entrypoint` catches an explicit shell in `command`** (`["/bin/sh", "/script/sync.sh"]` fails admission) — use direct script exec `["/script/sync.sh"]` (CM file defaultMode 0555, shebang interprets; container-init execs escape pod-scoped tetragon). The scanning group's `allow-trivy-scan-jobs` is the documented exception.
-- **`dryrun_check` fails any braced `${VAR}` token in the embedded script** (postBuild-token false positive — flux only substitutes declared vars, so `$VAR` and `${VAR}` reconcile identically); write embedded shell unbraced (`AUTH="$O2_USER:$O2_PASS"`).
-- **O2 v1.0.1 dual-field naming**: dashboard list entries carry `dashboard_id` (snake) at entry level plus version-nested bodies (`v5` with camel `dashboardId`) — the id-lookup jq walks both (`(.dashboardId // .dashboard_id // empty)`); a lookup that misses makes the create-only POST duplicate dashboards (three created live before the fix, cmdshift/platform#206).
-- **Parked alerts** (inventory, not rationale): `velero_repo_maintenance_failed` is no longer parked — restored with `enabled: true` (its failure_total stream exists; the `increase(...[2h])` condition can't fire on historical nonzero counters, cmdshift/platform#206). `trivy_critical_image_vulnerabilities` is likewise no longer parked — restored with the openobserve-sync set once its stream materialized (see the [scanning README](../scanning/README.md); cmdshift/platform#242).
+### Facts
+
+- **Both quotas**: requests 3 CPU / 10Gi, limits 20 CPU / 16Gi, 32 pods.
+- **LimitRange defaults**: request 10m / 24Mi, limit 200m / 64Mi per container, sized from a config-reloader sidecar audit.
+
+### Sizing
+
+- Steady-state request sum ~2.9Gi (2928Mi), ~70% headroom under each 10Gi quota; re-verify the sums when a workload joins the namespace. Per-workload derivations are in the observability README's component `### Sizing` blocks (openobserve 2Gi, gateway 400Mi, agent 144Mi, kube-state-metrics 48Mi).
+
+## vertical-pod-autoscalers
+
+### Facts
+
+- One VPA each for openobserve, the collector agent, the collector gateway, and kube-state-metrics; all Off mode (recommendations only, never mutation). Policy: [autoscaling README](../autoscaling/README.md).
+
+## openobserve-sync
+
+### Traps
+
+- **Re-run trigger is the configMapGenerator hash suffix** plus `kustomize.toolkit.fluxcd.io/force: Enabled` on the Job. A completed Job never re-runs otherwise; any script, stream, dashboard, alert, or destination edit changes a CM name, so flux deletes and recreates the Job.
+- **`dryrun_check` can't validate a changed Job pod template**: the field is immutable, so a server dry-run fails with "field is immutable". The force annotation's delete-and-recreate is the designed path; treat that failure on this Job as expected noise and verify at `flux_wait`.
+- **`dryrun_check` fails any braced `${VAR}` in the embedded script** (a postBuild-token false positive; flux substitutes only declared vars). Write embedded shell unbraced (`AUTH="$O2_USER:$O2_PASS"`).
+- **kyverno `deny-shell-entrypoint` rejects an explicit shell in `command`** (`["/bin/sh", "/script/sync.sh"]`). The Job runs `["/script/sync.sh"]` directly (CM `defaultMode` 0555, the shebang interprets; container-init execs escape pod-scoped tetragon). The scanning group's `allow-trivy-scan-jobs` is the documented exception.
+- **Artifact freshness**: `sync_wait` proves bucket parity, not the source artifact. When a fix must land now, `flux reconcile source bucket main` before `flux_wait`.
+
+### Facts
+
+- **Scope**: the only GitOps path for O2 destinations, streams, dashboards, and alerts (OSS O2 has no CRDs, CLI, or Terraform). Calls the O2 REST API.
+- **Image**: `platform/openobserve-sync:default` (alpine + curl + jq), built by `cluster/local/images/`. `scripts/sync.sh` (POSIX sh, small named functions) rides a configMapGenerator CM, so script edits reconcile through flux with no terraform round-trip.
+- **Flow**: destinations → stream seeding → dashboards → alerts.
+- **Auth**: env from `secret/openobserve-credentials` (`ZO_ROOT_USER_EMAIL` / `ZO_ROOT_USER_PASSWORD`). No ServiceAccount; `automountServiceAccountToken: false`.
+- **API shapes**: the v2 alerts path is `/api/v2/{org}/alerts` (v2 before the org segment; `/api/{org}/v2/alerts` 404s). List endpoints wrap: alerts `{"list":[…]}`, dashboards `{"dashboards":[…]}`.
+- **Destination**: one `email` destination (`destinations/email.json`), recipient `admin@cloud.test`, the root user and so an implicit org member.
+
+## openobserve-sync streams
+
+### Traps
+
+- **`POST /api/{org}/<stream>/_json` is logs-only**: seeding a metrics stream name through it creates a phantom logs stream, and the v2 alerts API (bound to the alert's `stream_type`) still answers `Stream not found` (404). Metrics streams seed via `POST /api/{org}/ingest/metrics/_json` with `[{"__name__":"<stream>","__type__":"gauge","value":0,"_timestamp":...}]`; `__type__` locks on the first record.
+- **The sync stops at the first alert whose stream is missing**: alerts are created in glob order with a bounded stream retry, then a `404 Stream … not found` exits 1 (BackoffLimitExceeded). Every later-alphabet alert stays absent and the `observability-config` health check goes red.
+- **Lazily materialized streams abort a rebuild's re-seed**: `kube_pod_container_status_waiting_reason`, `kube_pod_container_status_terminated_reason`, `kube_job_failed`, `velero_repo_maintenance_failure_total`, and `trivy_image_vulnerabilities` only appear on their first event. `streams/lazily-materialized-streams.json` seeds them as 0-gauges (0 never matches a reason-filtered alert). After an O2 PVC rebuild, the first sync run surfaces any new missing stream the same way; add it to that file instead of hand-seeding O2.
+- **Never seed a timestamp gauge with 0** (it reads as "last success at epoch 0"): `velero_backup_last_successful_timestamp` carries `"seed": "now"`. Seed rows carry no labels, so they can't match a selector like `{schedule="pvcs"}`.
+- **The `up` stream is never seeded**: no fake `up=1` rows.
+
+### Facts
+
+- **Pattern**: each dashboard or alert stream ships in `streams/<name>.json`, a JSON array of `{"stream": "<name>", "type": "metrics"|"logs"}` (optional `"seed"`). The script existence-gates each entry with `GET streams?type=<type>` and seeds only missing ones (metrics value 0, so no alert fires on a seed; logs via `/<stream>/_json`). Streams also auto-create on first ingest of the right type.
+- **`streams/kubernetes-events.json`** seeds `k8s_events` for O2-rebuild recovery; normally the gateway already feeds it and the Job logs `stream exists: k8s_events`.
+
+## openobserve-sync dashboards
+
+### Traps
+
+- **Dashboards are create-only by title**: POST always creates, so the script re-fetches the list per file and skips existing titles. UI edits win; a Git edit to an existing dashboard never lands. To make Git win, `DELETE /api/{org}/dashboards/{dashboard_id}` (id from the GET list by exact title, root auth) before the reconcile, so the CM-hash-retriggered Job re-creates it. Dashboards are Git-owned and disposable, so the delete is safe.
+- **List entries are dual-field**: entry-level `dashboard_id` (snake) plus a version-nested body (`v5` with camel `dashboardId`). The id lookup walks both (`(.dashboardId // .dashboard_id // empty)`); a missed lookup makes the POST duplicate dashboards. GET-by-id nests the dashboard under `.v5` (top-level `.title` / `.dashboardId` are null).
+- **Every panel query's `fields.stream` must be a non-null string**: `"stream": null` fails the whole POST with 422 `invalid type: null, expected a string`. Pure-PromQL queries still name their primary metric there.
+- **Each generated CM has its own ~256KB last-applied cap**, so dashboards split by domain into separate configMapGenerator entries. `kubernetes-clusters-overview.json` rides its own `openobserve-sync-dashboards-overview` CM at the nested `/dashboards/overview` mount (`sync.sh` uses a recursive `find /dashboards`). Minified (237,258 B) it escapes to ≈260.6KB against the 262,144-byte cap; `dryrun_check` is the authoritative verdict. Keep splitting as dashboards grow.
+
+### Facts
+
+- **Set**: `openobserve-sync-dashboards` holds 12 files; the overview CM holds 1. `Host Metrics`, `Kubernetes / Node (Pods)` (variable stream `k8s_pod_memory_working_set`), `Kubernetes / Events`, and `Kubernetes Clusters Overview` come from the o2 dashboards repo, adapted to per-node groupings.
+- **Node identity**: hostmetrics series carry `k8s_node_name`, so `Kubernetes  / Nodes` CPU%/Mem% panels use `system_{cpu,memory}_utilization` per node and storage panels `sum by (k8s_node_name[, device])`. Cadvisor `container_fs_*` carry native labels, so `Kubernetes  / Namespaces` disk panels use `namespace`, not `k8s_namespace_name`.
+- **`OpenObserve Internals`** is the O2 self-monitoring dashboard; its Query-Cache panels drop the `pod=~".*querier.*"` selectors (`openobserve-0` is role=all). `OpenObserve Infrastructure` is not synced: 56/62 panels filter on distributed-role pod names and 6 read `k8s_pod_cpu_utilization`, which kubeletstats never emits. Re-adapt only for a distributed O2 or a fixed source.
+- **Clusters Overview** drops the two `_o2_service_graph` panels ("Custom Resource Definitions" Panel_ID6551210, "VPAs" Panel_ID8517410; no traces emitter or CRD watch exists) and the emptied "Custom Resources" tab. The Overview tab's "CRDs" panel (a `kube_*` counter) stays.
+- **`Kubernetes / Events`** reads `k8s_events` (real-time watch, no backfill); `severity` holds raw `Normal` / `Warning`.
+
+## openobserve-sync alerts
+
+### Traps
+
+- **Alerts are create-only by name**: `sync_alerts` skips an existing name. To land an edit, `DELETE /api/v2/default/alerts/{alert_id}` (id from the `{"list":[…]}` GET by exact name) before the edited JSON reaches the bucket (the sync container mirrors within seconds); the re-triggered Job re-creates it and O2 evaluates it immediately.
+- **O2 v1.1.2 alert semantics**: a zero-row `<` / `<=` gate records a firing but sends no mail, so absence must return a series (`absent_over_time`). Every single-threshold alert lands `[critical]`; "Warning:" prefixes are text only. `row_template` isn't rendered and rows are label dumps, so shape series with `max by (…)` to name the object (`job_failed` uses `namespace, job_name`). Evaluation is immediate at creation, aligned to `frequency`, and paused during `silence`. `period` is a look-back ("true at any step in the last `period` minutes"), not a `for:`.
+- **Gauges that appear only after a first success need an absence arm**: `velero_backup_last_successful_timestamp` emits only after a fully successful backup (PartiallyFailed never writes it); velero re-derives it from existing Completed backups on resync. `velero_backup_stale` uses `… or absent_over_time(…{schedule="pvcs"}[26h])`, with `max_over_time` on the staleness arm.
+- **PartiallyFailed lands in the partial-failure counter**, not the failure counter; a rule on the failure counter alone misses failed volume data.
+- **One-shot spikes don't page**: `increase(<counter>[window]) > 0` fires only on deltas, so historical nonzero counters are safe (`velero_repo_maintenance_failed` relies on it). Sustained windows (`min_over_time`) filter transient dips (`node_not_ready` requires 5m continuously NotReady). A rebuild's runc fork kills fire `tetragon_enforcement_kill` once (no sustained window; expected, security README `## tetragon events`).
+- **Check what a controller exports before alerting**: flux v2.7-era controllers (source v1.9.2, helm v1.6.2) don't export `gotk_resource_info`. Never seed-fake a missing metric.
+
+### Facts
+
+- **Set**: 21 detector JSONs in `alerts/`, one per file; delivery O2 → SMTP → mailpit. A new detector is a JSON file there; the CM hash re-triggers the Job.
+- **`watchdog`** always fires; its silence in mailpit is the one signal that survives a broken detector stack.
+- **Flux pack** (`o2-alerts-library` fluxcd, CC-BY-4.0, from awesome-prometheus-alerts): `flux_helmrelease_failure`, `flux_kustomization_failure`, `flux_source_issue` read `increase(controller_runtime_reconcile_total{result="error"}[15m]) > 0` with a per-kind `controller` regex (`helmrelease` / `kustomization` / `gitrepository|helmrepository|bucket|ocirepository`). Keep the source block verbatim; descriptions are operator guidance. Beyond reconcile errors, the upstream path is kube-state-metrics `flux_resource_info` (fluxcd/flux2-monitoring-example#35). `flux_image_issue` is parked: image automation runs `create: false`, so its stream never exists.
+- **Scanning**: `trivy_critical_image_vulnerabilities` is active ([scanning README](../scanning/README.md)).

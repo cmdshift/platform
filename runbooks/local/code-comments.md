@@ -1,6 +1,6 @@
 # Code comments — runbook
 
-The rules live in the **Comments section of the [`writing-yaml` skill](../../.agents/skills/writing-yaml/SKILL.md)** (cmdshift/platform#136) — this runbook holds the worked examples, the marker vocabulary, and the sweep checklist. Lineage: the original comment-style rules were codified in cmdshift/platform#43 and swept across `manifests/**` + `tools/bin/*` in PR cmdshift/platform#45.
+The rules live in the Comments section of the [`writing-yaml` skill](../../.agents/skills/writing-yaml/SKILL.md) — this runbook holds the worked examples, the marker vocabulary, and the sweep checklist.
 
 ## The delete-test
 
@@ -8,19 +8,19 @@ The rules live in the **Comments section of the [`writing-yaml` skill](../../.ag
 
 - narration (`# enable hostNetwork`) — reconstructable from the value → delete
 - restate-then-explain (`# 512Mi — the memory limit`) — the "512Mi" half is noise → trim to the why
-- why + evidence — not reconstructable → move to the group README decision table (the cmdshift/platform#183 pattern; a comment never carries the why + ref anymore)
+- why + evidence — not reconstructable → move to the group README (sizing evidence into the component's `### Sizing`); a comment never carries the why.
 
 ## Worked examples from the tree
 
-Note: the cmdshift/platform#183 sweep moved nearly all manifest rationale into the group READMEs (`bases/<group>/README.md`) — the examples below show the *pattern*; the live `kyverno-values.yaml` etc. carry no comment now, their stories live in `policies-config/README.md` decision tables.
+The examples below show the *pattern* — the live manifests carry bare values; the stories live in the group READMEs.
 
-**Good — surprising choice with provenance** (pattern; live story now in `policies-config/README.md`):
+**Good — surprising choice with provenance** (live story: `policies/README.md` `## kyverno`):
 
-The value looks like a mundane mirror override, but it's a workaround for a silent upstream failure (reg.kyverno.io, the default vanity proxy of ghcr, fails pull-through silently — 404 on miss; ghcr carries identical content, cmdshift/platform#71). That rationale lives in the group README's decision table; the manifest carries the bare value.
+The value looks like a mundane mirror override, but it's a workaround for a silent upstream failure (reg.kyverno.io, the default vanity proxy of ghcr, fails pull-through silently — 404 on miss; ghcr carries identical content). That rationale lives in the group README's decision table; the manifest carries the bare value.
 
-**Good — evidence at the value** (pattern; live story in `backups/README.md`):
+**Good — evidence at the value** (live story: `backups/README.md` `## velero sizing`):
 
-The sizing evidence (`limit = 2x request: kopia repo-maintenance spikes OOM-killed the server at 1.5x`, cmdshift/platform#20) lives in the group README's sizing decision; the manifest carries the bare `memory: 512Mi`.
+The sizing evidence lives in the group README's `### Sizing` (`manifests/bases/backups/README.md` `## velero sizing`: request 448Mi covers the observed kopia burst, limit 512Mi deliberately under 1.5× — a 1.5× limit OOM-killed the server); the manifest carries the bare `memory: 512Mi`.
 
 **Good — deviation marker** (still live: `storage-config/local-path.storage-class.yaml`):
 
@@ -30,7 +30,7 @@ allowVolumeExpansion: false # true in the cloud
 
 The comment is not about why `false` is right — it's about what must change when this tree moves to real Talos.
 
-**Bad — tool-mechanics narration** (deleted in the cmdshift/platform#43 sweep, pattern):
+**Bad — tool-mechanics narration** (pattern):
 
 ```yaml
 # flux will re-reconcile this configmap on data change, but helm-controller only
@@ -40,7 +40,7 @@ The comment is not about why `false` is right — it's about what must change wh
 This explains how the pipeline works — the README/runbook owns that story. If there's a trap at *this* value, state the trap and link, don't teach the mechanism:
 
 ```yaml
-# values-only changes don't re-trigger helm-controller — see runbooks/local/pipeline-wedged.md
+# values edits ride the values CM (watch label) — see runbooks/local/pipeline-wedged.md
 ```
 
 **Bad — dated, provenance-less** (pattern):
@@ -49,7 +49,7 @@ This explains how the pipeline works — the README/runbook owns that story. If 
 # bumped from 128Mi to 256Mi in Aug 2025 after the OOM
 ```
 
-The date and the from-value are git history; the why and the ref move to the group README's sizing decision table. What survives at the value is nothing:
+The date and the from-value are git history; the why and the evidence belong in the group README's `### Sizing`. What survives at the value is nothing:
 
 ```yaml
 memory: 256Mi
@@ -70,7 +70,7 @@ Rules:
 
 ## Where a comment ends and docs begin
 
-- **Manifest comment**: a functional note with no issue ref — the why, the evidence numbers, and the `cmdshift/platform#N` ref live in the README decision table.
+- **Manifest comment**: a functional note — the why and evidence numbers live in the group README; issue refs live only in CHANGELOG, commits, PRs, and issues.
 - **Group README** (`manifests/bases/<group>/README.md`): the group-level decision and its timeless rationale.
 - **Runbook** (`runbooks/local/`): the procedure, the mechanics, the worked recovery.
 - **CHANGELOG**: the dated story of the incident/decision.
@@ -85,5 +85,5 @@ If a comment is carrying a why, it's docs — move the narrative (why + evidence
 4. Tool-mechanics explanations → delete or replace with a link to the owning README/runbook.
 5. TODOs without an issue ref → file the issue (`file-issue` skill) or delete.
 6. Marker spellings exact? (`grep -rn "in the cloud" <path>`); each marker has its `manifests/clusters/cloud/notes.md` counterpart.
-7. Surface syntax: an embedded config takes its own language's comment syntax, not YAML's `#` — JSON payloads (the openobserve-sync alerts/dashboards/streams) take none; a wrong-syntax comment can crashloop the consumer (the removed Alloy River config, cmdshift/platform#39).
+7. Surface syntax: an embedded config takes its own language's comment syntax, not YAML's `#` — JSON payloads (the openobserve-sync alerts/dashboards/streams) take none; a wrong-syntax comment can crashloop the consumer.
 8. Values you changed this session: comment updated in the same change, not "later".

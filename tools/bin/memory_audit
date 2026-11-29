@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Memory usage-vs-limits audit across all containers.
+# Memory usage-vs-limits audit across all containers (kubectl top; no O2
+# dependency).
 #   memory_audit [threshold_pct]   # default 50
+# Siblings: cpu_audit (CPU limits), request_audit (requests), vpa_recs
+# (recommendations). Judge trends, not snapshots: the first ~3h of a fresh
+# cluster is a ramp.
 # Normalizes Mi/Gi (the classic bug: '1Gi' parses as 1 in naive awk).
 # Footer: containers with no memory limit — expected 3 (control-plane
 # statics); anything else is a finding.

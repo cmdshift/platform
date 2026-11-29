@@ -6,7 +6,7 @@
 # podSelector, exec /bin/sh inside it, expect the enforcement kill, and read
 # the BPF counters before/after.
 #
-# What this automates (each step cost a debugging round somewhere):
+# What this automates:
 #   - the probe label is derived from the TracingPolicy's OWN podSelector
 #     (flux-system pods carry only app=<controller>, so the probe must copy
 #     the exact key/value or it lands out of scope silently);
@@ -28,6 +28,23 @@
 #   exit 137 + NENFORCE +1 = enforcement kill confirmed
 #   exit 0  = no match / policy in monitor (check NMONITOR delta)
 #   exit 255 with "exec: errno" = Override(EACCES)
+# Gotchas:
+#   - The tetragon_policy_events_total line lags one collector scrape (up
+#     to ~60s); the immediate check is the exit code + tetra counters.
+#   - bprm_check kill events are pod-less: that metric and `tetra -o json`
+#     are the event surfaces; log sinks never see them.
+#   - The probe pod is deleted on exit; a crashed run leaves
+#     tetragon-probe-<pid> in flux-system.
+#   - The probe proves the policy, not every image: busybox hardlinks every
+#     applet, so /bin/sh reaches the hook as /bin/sh. The hook matches the
+#     RESOLVED path, so an image whose /bin/sh is a symlink (alpine:
+#     -> /bin/busybox) survives a list without /bin/busybox while the probe
+#     dies (the flux controller images are that shape). For a new image
+#     family, also `kubectl exec <pod> -- /bin/sh -c true` into a running
+#     pod (expect 137).
+#   - An Exists-only selector (exec-deny-list-backups-jobs) yields no probe
+#     label: the probe lands out of scope and reads exit 0 / NPOST 0. That
+#     is the known limitation, not a regression.
 # Exit 0 = probe ran (interpret the numbers), 1 = setup failure, 2 = usage.
 
 set -euo pipefail

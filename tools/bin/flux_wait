@@ -11,16 +11,24 @@
 # non-integer or zero cap would silently disable the timeout). Exit 3 = the
 # -c status check found groups still progressing.
 #
+# Sizing the cap: the default 42 polls covers the fresh-rebuild worst case
+# (~10m). A single-group change is green within ~5 polls (~1m); pending past
+# ~8 polls is almost always failing, not slow (dry-run rejection, dependency
+# cycle, health check), so `kubectl describe` instead of waiting out the
+# cap. `flux_wait 15` is a good interactive cap.
+#
 # Poll loop: reconcile, sleep 5s (the reconcile is synchronous — flux has
 # already applied by the time it returns; the sleep lets the tree start
 # cascading), then poll. Each poll first greps for REAL failures: Ready=False
-# (never Unknown — that is in-progress) with a message that is not a
-# dependency-wait state. Dependency-wait
+# with a message that is not a dependency-wait state. Ready=Unknown
+# ("Reconciliation in progress") is pending, never failure: a lone
+# first-wave group mid-install on a fresh rebuild reads Unknown. Ready=False
+# with an EMPTY message is a transitioning group: pending. Dependency-wait
 # messages are matched UNANCHORED as substrings ("is not ready",
 # "revision is not up to date") — flux composes them freely
-# ("dependency 'x/observability' revision is not up to date") and anchored
-# regexes misclassified the composite as a real failure, aborting the loop
-# mid-cascade. A real failure never self-heals
+# ("dependency 'x/observability' revision is not up to date"), and an
+# anchored regex misclassifies the composite as a real failure, aborting the
+# loop mid-cascade. A real failure never self-heals
 # mid-poll (flux holds Ready=Unknown while a group progresses), so the loop
 # exits on the first one with the diagnose hint instead of burning the
 # remaining polls. Otherwise the pending list prints and the loop re-sleeps.

@@ -10,11 +10,13 @@
 # plus a TOTAL line. Events: the tetragon exec-inventory stream (ns security,
 # container export-stdout) — process_exec records only (kprobe enforcement
 # events excluded); the workload identity is INSIDE the event JSON, the k8s
-# labels are the exporter's (tetragon exporter-labels landmine). The stream
-# undercounts container-init/entrypoint execs (the init-exec gap) — an empty
-# result never proves a binary never runs at container start (kyverno owns
-# that half; security README).
-# Truncation: exits 1 with a warning when any window's result set hit the
+# labels are the exporter's (tetragon exporter-labels landmine). Volume:
+# ~0.4 events/min cluster-wide at 24h steady state; a 24h review returns ~11
+# groups, far under the 1000-group cap (re-measure before relying on it). The
+# stream undercounts container-init/entrypoint execs (the init-exec gap) — an
+# empty result never proves a binary never runs at container start (kyverno
+# owns that half; security README).
+# Truncation: exits 1 with a warning when the result set hit the 1000-group
 # cap (O2's `total` cannot be trusted for this) — a review must never
 # conclude from truncated data.
 # Exit 0 = complete review, 1 = truncated result or plumbing failure, 2 =

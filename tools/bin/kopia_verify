@@ -12,12 +12,30 @@
 #   kopia_verify <repo> index inspect --all
 #   kopia_verify <repo> logs list            |  logs show <session-id>
 # <repo> = the BackupRepository volume namespace (scanning, datastores, ...),
-# i.e. the bucket prefix velero/kopia/<repo>/ in bucket backups.
-# Connects with --readonly and accepts only read subcommands. Credentials come
-# from secrets backups/velero-s3-credentials (default) and
+# i.e. the bucket prefix velero/kopia/<repo>/ in bucket backups. Procedure:
+# runbooks/local/velero-backups.md, "Kopia repo integrity check".
+# Connects with --readonly (kopia itself refuses writes) and accepts only
+# read subcommands; snapshot/orphan deletion is deliberately not offered.
+# Credentials come from secrets backups/velero-s3-credentials (default) and
 # backups/velero-repo-credentials (repository-password), passed to docker by
-# env NAME only. The kopia config stays on the container tmpfs; cache + logs
-# land in .agents/temp/cache/kopia/{cache,logs}/<repo>/.
+# env NAME only. The kopia config stays on the container tmpfs: never
+# bind-mount repository.config, it embeds the S3 keys. `repository status`
+# prints accessKeyID (an identifier); the secret is masked.
+# Cache + logs land in .agents/temp/cache/kopia/{cache,logs}/<repo>/, capped
+# at 512 MB content + 512 MB metadata per repo (soft caps: scanning reached
+# 1.7 GB), so temp_prune lists them.
+# Gotchas:
+#   - The image pin tracks velero's kopia fork: on any velero bump,
+#     re-resolve it from go.mod's `replace github.com/kopia/kopia => …` line
+#     (velero v1.18.1 embeds kopia 0.22.3 plus an Azure-only patch, hence
+#     kopia/kopia:0.22.3).
+#   - Runs on local-test-internal, where docker's embedded DNS resolves
+#     s3.cloud.test to the load LB; local-test-bridge has no *.cloud.test
+#     aliases, and host loopback isn't reachable from a container.
+#   - kopia writes "Cannot determine current user" / "Connected to
+#     repository." to stderr: keep 2> separate when capturing --json output.
+#   - Keep --verify-files-percent downloads to one snapshot per run: they
+#     stream through the load haproxy (512Mi limit).
 # Exit codes: kopia's own; 1 = preflight/credential/connect failure; 2 = usage error.
 
 set -euo pipefail
