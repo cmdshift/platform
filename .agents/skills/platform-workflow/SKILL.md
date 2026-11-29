@@ -18,12 +18,15 @@ The standard loop for every change to `manifests/` (bases + clusters). Flux v2 d
 ```
 yaml_lint            # parse-check all YAML; prints every bad file, exit 1 if any
 kustomization_audit  # registration guard: every yaml in a kustomize dir must be referenced in that dir's kustomization.yaml
+dependency_audit     # dependsOn graph vs what each group renders: CRD providers, cross-group refs, the tetragon gate, cycles
 helm_verify          # renders every group overlay's HelmReleases with the values flux ships; FAILs on 0 (focused: helm_verify manifests/clusters/local/<group>)
 cr_validate          # server-side dry-run of CRs against on-cluster CRD schemas
 dryrun_check         # kustomize build + per-object server-side dry-run of a changed group
 ```
 
 `kustomization_audit` is the registration check next to `yaml_lint`'s parse check: an unregistered yaml in a kustomize dir silently never deploys (the landmine hit three times — cmdshift/platform#183 twice, cmdshift/platform#186's talos-backup VPA orphan). Values files (generator inputs) and the terraform-applied root `local.kustomization.yaml` are excepted automatically.
+
+`dependency_audit` is the ordering check, run on any change that adds a group, a CR kind, a cross-group reference, or touches a `dependsOn`: a missing edge reconciles fine on the live cluster (the CRDs/namespaces already exist) and only wedges the next fresh rebuild — the VPA-CRD cycle and the tetragon race both shipped that way. Offline (no cluster), ~3s.
 
 `dryrun_check <path>` is the whole-group gate: `kubectl apply` on a multi-doc build stops at the first failure, but the controller's dry-run failure message reads group-wide — dryrun_check reports EVERY failing object individually (catches CM last-applied-annotation oversize (~256KB, cmdshift/platform#171), kyverno denials, strict-decode errors pre-reconcile). It also resolves `${VAR}` tokens (flux `postBuild.substitute`) and FAILs any survivor — tokenized groups (CNPs, talos-backup) must gate through it, not raw `cr_validate` (the cilium FQDN regex rejects literal `${...}`).
 

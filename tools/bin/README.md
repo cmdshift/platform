@@ -56,6 +56,7 @@ The toolchain installs via `brew bundle --file=tools/Brewfile`.
 |---|---|
 | `yaml_lint` | parse-check all YAML manifests (pre-reconcile lint) |
 | `kustomization_audit` | registration guard: every yaml in a kustomize dir must be referenced (pre-reconcile) |
+| `dependency_audit` | flux `dependsOn` graph vs what each group renders — CRD providers, cross-group refs, tetragon gate, cycles (offline, pre-reconcile) |
 | `helm_verify` | render HelmReleases' values via `helm template` — bare = every group overlay (values-path check) |
 | `cr_validate` | server-side dry-run: validate CRs against on-cluster CRD schemas + admission (pre-reconcile) |
 | `dryrun_check` | kustomize build + per-object server-side dry-run — reports EVERY failing object (pre-reconcile) |
@@ -102,6 +103,43 @@ orphan): an unregistered file silently never deploys. Two failure shapes:
 `FAIL: <kustomization.yaml> — <entry> points at missing file` (broken
 registration). The `local.kustomization.yaml` exception:
 [manifests/bases/flux/README.md](../../manifests/bases/flux/README.md).
+
+### `dependency_audit`
+
+Ordering guard: a missing `dependsOn` edge reconciles clean on a live
+cluster (CRDs, namespaces, StorageClasses already exist) and wedges only
+the next fresh rebuild — the VPA CRDs shipping from `observability` while
+`secrets-config`/`certificates-config` (upstream of it) rendered VPAs was a
+cycle no live check could see, and tetragon raced every workload group
+because nothing depended on it. The tool reads what each group *renders*
+(offline `kubectl kustomize` of every root CR's `spec.path`), so the edge
+set is derived, not trusted. Rules and their rationale:
+[manifests/README.md](../../manifests/README.md) → Dependency rules.
+
+- **The provider map is the one hand-kept part**: API group (or
+  `group/Kind`, checked first — `cilium.io/TracingPolicy` ships with
+  `security` while the rest of `cilium.io` is bootstrap cilium) → the
+  Kustomization whose release ships the CRDs. An unmapped API group FAILs
+  with the fix in the message, so a new chart's first CR forces the entry.
+  `@bootstrap` = installed by terraform/Talos before flux runs.
+- **Transitive vs direct**: CRD providers and references need only be
+  reachable through `dependsOn`; the tetragon gate (`security-config`, or
+  `security` for a group `security-config` itself depends on) must be a
+  direct edge — readable at each group, and immune to someone trimming an
+  intermediate edge.
+- **Graph errors short-circuit**: dangling names and cycles print first and
+  skip the content checks (closure over a cycle is meaningless). A
+  dangling name is the root-trim landmine — the Kustomization object must
+  exist, ready or not.
+- **Reference matching is text-based for StorageClass and ClusterIssuer**
+  (`storageClass(Name): <name>` / `cert-manager.io/cluster-issuer: <name>`
+  anywhere in the build, helm values in ConfigMaps included — that's how
+  it catches a chart's PVC), structured for the rest. References to
+  objects no group renders are ignored, except namespaces: a namespace no
+  group renders and terraform doesn't own (`kube-system`, `flux-system`,
+  `default`) FAILs.
+- A kustomize build failure is exit 2 (the build would wedge flux too —
+  `dryrun_check` is the per-object diagnosis).
 
 ### `helm_verify`
 
