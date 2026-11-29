@@ -18,7 +18,7 @@ All 13 ValidatingPolicies run in **Deny** mode (cmdshift/platform#84 added the f
 
 `require-graceful-termination` floors `terminationGracePeriodSeconds` at 5 (unset = 30s default = compliant); the 1s-terminating system agents are excepted below. preStop hooks are deliberately a convention (effectiveness can't be validated — see the adding-a-workload runbook §2b), not a policy.
 
-`deny-shell-entrypoint` is the admission-time backstop for the tetragon exec deny-list (container-init execs escape tetragon's pod-scoped enforcement — security/README.md): its binary list is **verbatim the tetragon deny-list's and the two layers must move in lockstep** — a binary added to one enforcement layer and not the other is either a silent gap (tetragon killed it, admission passed) or a wedge (admission denies pods the runtime layer was fine with).
+`deny-shell-entrypoint` is the admission-time backstop for the tetragon exec deny-list (container-init execs escape tetragon's pod-scoped enforcement — security/README.md): its binary list is **verbatim the tetragon deny-list's and the two layers must move in lockstep** — a binary added to one enforcement layer and not the other is either a silent gap (tetragon killed it, admission passed) or a wedge (admission denies pods the runtime layer was fine with). The two layers see different strings — admission matches the command as written, tetragon the resolved file — which is why the shared list carries `/bin/busybox` (the resolved target of every alpine applet; security/README.md → exec deny-list landmines).
 
 ## PolicyException registry (`policies-config/`)
 

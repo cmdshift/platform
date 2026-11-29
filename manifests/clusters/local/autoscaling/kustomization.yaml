@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../bases/autoscaling
+configMapGenerator:
+  - name: vpa-values
+    namespace: kube-system
+    files:
+      - values.yaml=vpa-values.yaml
+    options:
+      disableNameSuffixHash: true
+      labels:
+        reconcile.fluxcd.io/watch: Enabled

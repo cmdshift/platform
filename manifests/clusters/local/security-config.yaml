@@ -8,6 +8,7 @@ spec:
   retryInterval: 5s
   dependsOn:
     - name: security
+    - name: autoscaling
   sourceRef:
     kind: Bucket
     name: main

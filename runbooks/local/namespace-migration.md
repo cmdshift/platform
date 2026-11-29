@@ -12,7 +12,8 @@ How the 2026-09-07 namespace refactor landed, the conventions it locked in, and 
 | `secrets` | `secrets` | external-secrets + ClusterSecretStore |
 | `policies` | `policies` | kyverno + all PolicyException objects |
 | `storage` | `storage` | local-path-provisioner |
-| `observability` | `observability` | openobserve, openobserve-collector (agent DaemonSet + gateway Deployment), kube-state-metrics, metrics-server, vpa (the last two install into kube-system but their HelmReleases live in the observability group by domain) |
+| `observability` | `observability` | openobserve, openobserve-collector (agent DaemonSet + gateway Deployment), kube-state-metrics, metrics-server (installs into kube-system but its HelmRelease lives in the observability group by domain) |
+| `autoscaling` | `kube-system` (exception: cluster plumbing, no own namespace) | vpa recommender |
 | `backups` | `backups` | velero, talos-backup (CronJob) |
 | `security` | `security` | tetragon |
 | `scanning` | `scanning` | trivy-operator (split out of `security`, cmdshift/platform#60) |

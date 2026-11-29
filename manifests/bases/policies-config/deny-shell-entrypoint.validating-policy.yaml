@@ -35,6 +35,7 @@ spec:
             .all(e, !(e in [
               '/bin/sh', '/bin/bash', '/bin/dash', '/bin/ash', '/bin/zsh',
               '/usr/bin/sh', '/usr/bin/bash', '/usr/bin/dash', '/usr/bin/zsh',
+              '/bin/busybox', '/usr/bin/busybox',
               '/usr/bin/python', '/usr/bin/perl', '/usr/bin/ruby', '/usr/bin/node',
               '/usr/bin/env', '/usr/bin/nc', '/bin/nc',
               '/usr/bin/socat', '/bin/socat',

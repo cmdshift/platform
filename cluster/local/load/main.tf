@@ -5,9 +5,11 @@ resource "docker_image" "haproxy" {
 }
 
 resource "docker_container" "load" {
-  name     = var.name
-  image    = docker_image.haproxy.name
-  hostname = var.hostname
+  name         = var.name
+  image        = docker_image.haproxy.name
+  hostname     = var.hostname
+  wait         = true
+  wait_timeout = 180
   networks_advanced {
     name = var.net.bridge_network_id
   }
@@ -38,6 +40,17 @@ resource "docker_container" "load" {
   }
   memory      = 512
   memory_swap = 512
+  upload {
+    file       = "/usr/local/etc/haproxy/healthcheck.sh"
+    executable = true
+    content    = file("${path.module}/scripts/healthcheck.sh")
+  }
+  healthcheck {
+    interval = "2s"
+    timeout  = "20s"
+    retries  = 3
+    test     = concat(["CMD", "/usr/local/etc/haproxy/healthcheck.sh"], local.health_targets)
+  }
   upload {
     file    = "/usr/local/etc/haproxy/cloud.pem"
     content = data.local_sensitive_file.cloud_pem.content

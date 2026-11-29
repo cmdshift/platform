@@ -8,6 +8,7 @@ spec:
   retryInterval: 5s
   dependsOn:
     - name: observability
+    - name: security-config
   sourceRef:
     kind: Bucket
     name: main

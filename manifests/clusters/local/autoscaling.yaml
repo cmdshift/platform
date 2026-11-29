@@ -1,0 +1,18 @@
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: autoscaling
+  namespace: flux-system
+spec:
+  interval: 1h
+  retryInterval: 5s
+  dependsOn:
+    - name: sources
+    - name: security
+  sourceRef:
+    kind: Bucket
+    name: main
+  path: ./manifests/clusters/local/autoscaling
+  prune: true
+  wait: true
+  timeout: 3m

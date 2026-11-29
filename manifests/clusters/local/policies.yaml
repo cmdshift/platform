@@ -11,6 +11,7 @@ spec:
     - name: sources
     - name: networking
     - name: flux
+    - name: security-config
   sourceRef:
     kind: Bucket
     name: main

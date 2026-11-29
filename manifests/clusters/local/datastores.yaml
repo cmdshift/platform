@@ -12,6 +12,7 @@ spec:
     - name: crds
     - name: certificates
     - name: networking
+    - name: security-config
   sourceRef:
     kind: Bucket
     name: main

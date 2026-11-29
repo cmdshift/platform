@@ -49,6 +49,6 @@ Comments are a maintenance cost: stale ones actively lie. **Default is no commen
 
 Run, in order, before pushing anything through the reconciliation pipeline (the `platform-workflow` skill owns the full loop):
 
-1. `yaml_lint` + `kustomization_audit` — parse + registration check on every touched dir.
+1. `yaml_lint` + `kustomization_audit` + `dependency_audit` — parse + registration + `dependsOn`-graph check (a new CR kind, cross-group reference, or pod-running group needs its edge).
 2. `cr_validate` — CRD-backed objects against the on-cluster schema (undeclared fields fail the root dry-run and wedge the whole dependency chain).
 3. `--dry-run` (`kubectl apply --dry-run=server` / `helm_verify` / `dryrun_check`) on new or updated YAML before the sync container picks it up.

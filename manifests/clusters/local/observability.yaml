@@ -12,6 +12,8 @@ spec:
     - name: networking
     - name: certificates
     - name: secrets-config
+    - name: storage-config
+    - name: security-config
   sourceRef:
     kind: Bucket
     name: main

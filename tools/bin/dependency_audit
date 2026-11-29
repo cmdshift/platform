@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# Audit the flux dependsOn graph against what each group actually renders.
+# Reads the root kustomization's Kustomization CRs, builds every group's
+# spec.path (kubectl kustomize — offline, no cluster) and checks:
+#   graph     every dependsOn names a Kustomization in the root list; no cycles
+#   crds      every custom kind's provider group (PROVIDERS map below) is in
+#             the group's transitive dependsOn, and is never the group itself
+#             — CRs live in a group that dependsOn the release shipping their
+#             CRDs. An API group missing from the map FAILs: add it.
+#   refs      objects another group renders are in the transitive dependsOn:
+#             Namespace (metadata.namespace, HelmRelease targetNamespace),
+#             StorageClass (storageClass/storageClassName, helm values
+#             included), ClusterSecretStore (ExternalSecret secretStoreRef),
+#             ClusterIssuer (cert-manager.io/cluster-issuer, issuerRef),
+#             Gateway (parentRefs). Namespaces must be rendered by a group or
+#             be bootstrap-owned (kube-system flux-system default).
+#   tetragon  every group rendering a pod-creating kind lists security-config
+#             DIRECTLY in dependsOn (TracingPolicies load before any workload
+#             pod starts); a group security-config itself depends on lists
+#             security directly instead; security is exempt.
+#   dependency_audit [cluster-dir]   # default manifests/clusters/local
+# Run from the repo root (spec.path is repo-relative). Prints per-group OK /
+# FAIL lines; exit 0 = clean, 1 = any FAIL, 2 = usage or build error.
+
+set -euo pipefail
+
+GATE=security-config
+AGENT=security
+BOOTSTRAP_NAMESPACES=" kube-system flux-system default "
+POD_KINDS=" HelmRelease Deployment DaemonSet StatefulSet ReplicaSet Job CronJob Pod "
+BUILTIN_GROUPS=" core apps batch policy autoscaling rbac.authorization.k8s.io storage.k8s.io networking.k8s.io coordination.k8s.io admissionregistration.k8s.io apiextensions.k8s.io apiregistration.k8s.io scheduling.k8s.io certificates.k8s.io discovery.k8s.io node.k8s.io resource.k8s.io flowcontrol.apiserver.k8s.io "
+
+# API group (or group/Kind, checked first) -> the Kustomization whose release
+# ships the CRDs. @bootstrap = installed before flux runs (terraform
+# bootstrap: flux + cilium) or by Talos; no edge required.
+declare -A PROVIDERS=(
+  [autoscaling.k8s.io]=autoscaling
+  [cert-manager.io]=certificates
+  [external-secrets.io]=secrets
+  [cilium.io/TracingPolicy]=security
+  [cilium.io/TracingPolicyNamespaced]=security
+  [cilium.io]=@bootstrap
+  [gateway.networking.k8s.io]=crds
+  [postgresql.cnpg.io]=crds
+  [kafka.strimzi.io]=datastores
+  [opensearch.opster.io]=datastores
+  [policies.kyverno.io]=policies
+  [kyverno.io]=policies
+  [aquasecurity.github.io]=scanning
+  [velero.io]=backups
+  [helm.toolkit.fluxcd.io]=@bootstrap
+  [kustomize.toolkit.fluxcd.io]=@bootstrap
+  [source.toolkit.fluxcd.io]=@bootstrap
+  [notification.toolkit.fluxcd.io]=@bootstrap
+  [talos.dev]=@bootstrap
+)
+
+declare -A DEPS BUILT STATE CLOSURE PROVIDES GROUP_FAILED
+declare -a GROUPS_=()
+FAIL=0
+
+usage() {
+  echo "usage: dependency_audit [cluster-dir]" >&2
+  exit 2
+}
+
+help() { # print the header comment block
+  awk 'NR==1 {next} /^#/ {sub(/^# ?/,""); print; next} {exit}' "$0"
+}
+
+fail() { # group message
+  echo "FAIL: $1 — $2"
+  FAIL=1
+  GROUP_FAILED[$1]=1
+}
+
+load_groups() { # cluster-dir — fill GROUPS_/DEPS/BUILT from the root CRs
+  local dir="$1" file name path
+  while IFS= read -r file; do
+    [ -f "$dir/$file" ] || { echo "dependency_audit: root lists missing $dir/$file" >&2; exit 2; }
+    [ "$(yq -r '.kind' "$dir/$file")" = "Kustomization" ] || continue
+    [ "$(yq -r '.apiVersion' "$dir/$file")" = "kustomize.toolkit.fluxcd.io/v1" ] || continue
+    name=$(yq -r '.metadata.name' "$dir/$file")
+    path=$(yq -r '.spec.path' "$dir/$file")
+    GROUPS_+=("$name")
+    DEPS[$name]=$(yq -r '.spec.dependsOn[]?.name' "$dir/$file" | xargs)
+    BUILT[$name]=$(kubectl kustomize "$path" 2>&1) \
+      || { echo "dependency_audit: kustomize build failed for $name ($path):" >&2; echo "${BUILT[$name]}" >&2; exit 2; }
+  done < <(yq -r '.resources[]' "$dir/kustomization.yaml")
+  [ "${#GROUPS_[@]}" -gt 0 ] || { echo "dependency_audit: no Kustomization CRs under $dir" >&2; exit 2; }
+}
+
+is_group() { [[ -n "${DEPS[$1]+x}" ]]; }
+
+check_dangling() {
+  local g d
+  for g in "${GROUPS_[@]}"; do
+    for d in ${DEPS[$g]}; do
+      is_group "$d" || fail "$g" "graph: dependsOn '$d' is not a Kustomization in the root list"
+    done
+  done
+}
+
+visit() { # group stack — DFS cycle detection (STATE 1 = on stack, 2 = done)
+  local g="$1" stack="$2" d
+  STATE[$g]=1
+  for d in ${DEPS[$g]}; do
+    is_group "$d" || continue
+    case "${STATE[$d]:-0}" in
+      1) fail "$g" "graph: dependsOn cycle: $stack $g -> $d" ;;
+      0) visit "$d" "${stack:+$stack }$g ->" ;;
+    esac
+  done
+  STATE[$g]=2
+}
+
+check_cycles() {
+  local g
+  for g in "${GROUPS_[@]}"; do
+    [ "${STATE[$g]:-0}" = 0 ] && visit "$g" ""
+  done
+  return 0
+}
+
+closure() { # group — memoize the transitive dependsOn in CLOSURE (space-padded)
+  local g="$1" d acc=" "
+  [ -z "${CLOSURE[$g]+x}" ] || return 0
+  for d in ${DEPS[$g]}; do
+    is_group "$d" || continue
+    closure "$d"
+    acc+="$d ${CLOSURE[$d]# }"
+  done
+  CLOSURE[$g]="$acc"
+}
+
+reaches() { # group target — target in group's transitive dependsOn
+  closure "$1"
+  [[ "${CLOSURE[$1]}" == *" $2 "* ]]
+}
+
+direct() { # group target — target in group's own dependsOn
+  [[ " ${DEPS[$1]} " == *" $2 "* ]]
+}
+
+q() { # group yq-expr — evaluate against the group's build, one value per line
+  yq -N -r "$2" <<<"${BUILT[$1]}" 2>/dev/null | grep -v '^null$' | grep -v '^$' || true
+}
+
+index_provided() { # REF_KIND/name -> rendering group
+  local g ref
+  for g in "${GROUPS_[@]}"; do
+    while IFS= read -r ref; do
+      [ -n "$ref" ] && PROVIDES[$ref]=$g
+    done < <(q "$g" 'select(.kind == "Namespace" or .kind == "StorageClass" or .kind == "ClusterSecretStore" or .kind == "ClusterIssuer" or .kind == "Gateway") | .kind + "/" + .metadata.name')
+  done
+}
+
+provider_of() { # api-group kind -> provider, @bootstrap, @builtin or ""
+  local group="$1" kind="$2"
+  if [ -n "${PROVIDERS[$group/$kind]+x}" ]; then echo "${PROVIDERS[$group/$kind]}"
+  elif [ -n "${PROVIDERS[$group]+x}" ]; then echo "${PROVIDERS[$group]}"
+  elif [[ "$BUILTIN_GROUPS" == *" $group "* ]]; then echo "@builtin"
+  fi
+}
+
+check_crds() { # group
+  local g="$1" group kind p
+  while read -r group kind; do
+    p=$(provider_of "$group" "$kind")
+    case "$p" in
+      @*) ;;
+      "") fail "$g" "crds: $group/$kind has no provider — add the API group to PROVIDERS in tools/bin/dependency_audit" ;;
+      "$g") fail "$g" "crds: renders $group/$kind but ships its CRDs itself — move the CRs to a group that dependsOn $g" ;;
+      *) if ! is_group "$p"; then fail "$g" "crds: $group/$kind provider '$p' is not a Kustomization in the root list"
+         elif ! reaches "$g" "$p"; then fail "$g" "crds: renders $group/$kind but does not (transitively) dependsOn $p"; fi ;;
+    esac
+  done < <(q "$g" 'select(.kind) | ((.apiVersion | split("/") | .[0:-1] | join("/")) // "") + " " + .kind' \
+             | sed 's|^ |core |' | sort -u)
+}
+
+refs_of() { # group -> REF_KIND/name lines the group references
+  local g="$1"
+  {
+    q "$g" 'select(.metadata.namespace) | "Namespace/" + .metadata.namespace'
+    q "$g" 'select(.kind == "HelmRelease" and .spec.targetNamespace) | "Namespace/" + .spec.targetNamespace'
+    q "$g" 'select(.kind == "ExternalSecret") | .spec.secretStoreRef | select(.kind == "ClusterSecretStore") | "ClusterSecretStore/" + .name'
+    q "$g" '.. | select(tag == "!!map" and has("issuerRef")) | .issuerRef | select(.kind == "ClusterIssuer") | "ClusterIssuer/" + .name'
+    q "$g" 'select(.spec.parentRefs) | .spec.parentRefs[] | select((.kind // "Gateway") == "Gateway") | "Gateway/" + .name'
+    grep -oE 'storageClass(Name)?: *"?[A-Za-z0-9.-]+' <<<"${BUILT[$g]}" \
+      | sed -E 's|.*: *"?|StorageClass/|' || true
+    grep -oE 'cert-manager\.io/cluster-issuer: *"?[A-Za-z0-9.-]+' <<<"${BUILT[$g]}" \
+      | sed -E 's|.*: *"?|ClusterIssuer/|' || true
+  } | sort -u
+}
+
+check_refs() { # group
+  local g="$1" ref p
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    p="${PROVIDES[$ref]:-}"
+    if [ -z "$p" ]; then
+      if [[ "$ref" == Namespace/* ]] && [[ "$BOOTSTRAP_NAMESPACES" != *" ${ref#Namespace/} "* ]]; then
+        fail "$g" "refs: ${ref#Namespace/} is not rendered by any group (and is not bootstrap-owned)"
+      fi
+      continue
+    fi
+    [ "$p" = "$g" ] && continue
+    reaches "$g" "$p" || fail "$g" "refs: uses $ref (rendered by $p) but does not (transitively) dependsOn $p"
+  done < <(refs_of "$g")
+}
+
+check_tetragon() { # group
+  local g="$1" kind runs=0
+  [ "$g" = "$AGENT" ] && return 0
+  while IFS= read -r kind; do
+    [[ "$POD_KINDS" == *" $kind "* ]] && runs=1
+  done < <(q "$g" 'select(.kind) | .kind' | sort -u)
+  [ "$runs" = 1 ] || return 0
+  if reaches "$GATE" "$g"; then
+    direct "$g" "$AGENT" || fail "$g" "tetragon: runs pods ahead of $GATE — must list $AGENT directly in dependsOn"
+  else
+    direct "$g" "$GATE" || fail "$g" "tetragon: runs pods — must list $GATE directly in dependsOn"
+  fi
+}
+
+dependency_audit() {
+  case "${1:-}" in -h|--help) help; exit 0 ;; esac
+  [ $# -le 1 ] || usage
+  local dir="${1:-manifests/clusters/local}" g
+  [ -f "$dir/kustomization.yaml" ] || { echo "dependency_audit: no kustomization.yaml in $dir" >&2; usage; }
+  load_groups "$dir"
+  check_dangling
+  check_cycles
+  if [ "$FAIL" -ne 0 ]; then
+    echo "FAIL: graph errors — fix dangling/cyclic dependsOn before the content checks"
+    return 1
+  fi
+  index_provided
+  for g in "${GROUPS_[@]}"; do
+    check_crds "$g"
+    check_refs "$g"
+    check_tetragon "$g"
+    [ -n "${GROUP_FAILED[$g]:-}" ] || echo "OK: $g"
+  done
+  if [ "$FAIL" -eq 0 ]; then
+    echo "OK: ${#GROUPS_[@]} Kustomizations, dependsOn graph consistent"
+  fi
+  return "$FAIL"
+}
+
+dependency_audit "$@"

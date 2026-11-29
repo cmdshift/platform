@@ -15,7 +15,7 @@ Local-config overlay for the [observability](../observability/README.md) group: 
 
 ### VPA (openobserve.vertical-pod-autoscaler.yaml)
 
-All VPAs are **Off mode** — recommendations only, never mutation (cmdshift/platform#62). Rationale: [observability README §quotas/VPA](../observability/README.md).
+All VPAs are **Off mode** — recommendations only, never mutation (cmdshift/platform#62). Rationale: [autoscaling README §VPA objects](../autoscaling/README.md).
 
 ## openobserve-sync traps (cmdshift/platform#206)
 

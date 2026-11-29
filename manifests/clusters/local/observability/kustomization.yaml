@@ -43,11 +43,3 @@ configMapGenerator:
       disableNameSuffixHash: true
       labels:
         reconcile.fluxcd.io/watch: Enabled
-  - name: vpa-values
-    namespace: kube-system
-    files:
-      - values.yaml=vpa-values.yaml
-    options:
-      disableNameSuffixHash: true
-      labels:
-        reconcile.fluxcd.io/watch: Enabled

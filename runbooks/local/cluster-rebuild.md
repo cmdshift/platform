@@ -26,7 +26,7 @@ just bootstrap destroy -auto-approve     # fails by design (prevent_destroy) —
                                          # guard, not a problem; skip straight to the next line
 just cluster destroy -auto-approve       # ~1m; wipes PVCs; rustfs data persists on the
                                          # platform-storage-data volume (see Data implications)
-just cluster apply -auto-approve         # can hang at bootstrap — recovery below
+just cluster apply -auto-approve         # ~1m; holds at the LB health gate, can hang at bootstrap — recovery below
 just bootstrap apply -auto-approve       # ~90s incl. the API-up gate (cmdshift/platform#72);
                                          # blocks in plan polling the kube API until it answers
 ```
@@ -36,6 +36,7 @@ just bootstrap apply -auto-approve       # ~90s incl. the API-up gate (cmdshift/
 - Non-interactive shells must pass `-auto-approve` — terraform's plan-approval prompt EOFs without a TTY (`error asking for approval: EOF`) and the recipe dies in 3s.
 - Background with `just cluster apply -auto-approve > .agents/temp/cluster-apply.log 2>&1 &`, then `kill $PID` + `pkill -f "chdir=cluster/local apply"`.
 - Poll before killing: this run the apply **finished on its own in 16s** (37 resources). Kill only if it's still running at ~60s.
+- **Never kill it while `module.load.docker_container.load: Still creating…`** — that's the companion health gate (a cold apply holds there ~45s, ~57s total; `cluster/local/load/README.md`), not the bootstrap hang; an interrupted create leaves the LB tainted, and the replacement on the next apply is the stale-binding trap. Only a hang AT `talos_machine_bootstrap` gets the kill.
 - The kill point is expected to be after resource creation — the plan is 37 to add (containers + talos nodes + kubeconfig); flux "reconciles the rest eventually".
 - The root-CA step commands (README prerequisite above) are only needed if `cluster/local/.temp/tls/root_ca.{crt,key}` are missing (the path is under `cluster/local/.temp/`, NOT the repo root); intermediate + leaf regenerate via terraform.
 
@@ -72,12 +73,15 @@ terraform -chdir=cluster/local apply -auto-approve            # only bootstrap +
 Then watch convergence — **expect ~10 minutes**, progressing through the dependency chain in this order:
 
 ```
-sources → crds → namespaces → certificates → certificates-config
+sources → crds → namespaces → security (tetragon) → autoscaling (vpa) → security-config
+→ secrets → certificates → certificates-config
 → networking (cilium: the long pole; encryption = wireguard, cmdshift/platform#41)
 → flux → flux-config (adopts the Bucket + root) → policies
-→ storage → observability → observability-config
-→ backups
+→ storage → datastores → access → observability → observability-config
+→ backups → scanning
 ```
+
+Nothing that runs pods starts before `security-config` (`dependency_audit` enforces it), so a stall in the first line holds the whole tree — check `security`/`autoscaling`/`security-config` first.
 
 Watch convergence with `flux_wait` (interactive cap ~15) or `flux_wait -c` for an instant no-reconcile verdict; the triage if something stalls is [reconciliation-stuck.md](reconciliation-stuck.md):
 

@@ -12,6 +12,7 @@ spec:
     - name: secrets-config
     - name: networking-config
     - name: policies
+    - name: security-config
   sourceRef:
     kind: Bucket
     name: main

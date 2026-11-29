@@ -56,6 +56,7 @@ The toolchain installs via `brew bundle --file=tools/Brewfile`.
 |---|---|
 | `yaml_lint` | parse-check all YAML manifests (pre-reconcile lint) |
 | `kustomization_audit` | registration guard: every yaml in a kustomize dir must be referenced (pre-reconcile) |
+| `dependency_audit` | flux `dependsOn` graph vs what each group renders — CRD providers, cross-group refs, tetragon gate, cycles (offline, pre-reconcile) |
 | `helm_verify` | render HelmReleases' values via `helm template` — bare = every group overlay (values-path check) |
 | `cr_validate` | server-side dry-run: validate CRs against on-cluster CRD schemas + admission (pre-reconcile) |
 | `dryrun_check` | kustomize build + per-object server-side dry-run — reports EVERY failing object (pre-reconcile) |
@@ -102,6 +103,43 @@ orphan): an unregistered file silently never deploys. Two failure shapes:
 `FAIL: <kustomization.yaml> — <entry> points at missing file` (broken
 registration). The `local.kustomization.yaml` exception:
 [manifests/bases/flux/README.md](../../manifests/bases/flux/README.md).
+
+### `dependency_audit`
+
+Ordering guard: a missing `dependsOn` edge reconciles clean on a live
+cluster (CRDs, namespaces, StorageClasses already exist) and wedges only
+the next fresh rebuild — the VPA CRDs shipping from `observability` while
+`secrets-config`/`certificates-config` (upstream of it) rendered VPAs was a
+cycle no live check could see, and tetragon raced every workload group
+because nothing depended on it. The tool reads what each group *renders*
+(offline `kubectl kustomize` of every root CR's `spec.path`), so the edge
+set is derived, not trusted. Rules and their rationale:
+[manifests/README.md](../../manifests/README.md) → Dependency rules.
+
+- **The provider map is the one hand-kept part**: API group (or
+  `group/Kind`, checked first — `cilium.io/TracingPolicy` ships with
+  `security` while the rest of `cilium.io` is bootstrap cilium) → the
+  Kustomization whose release ships the CRDs. An unmapped API group FAILs
+  with the fix in the message, so a new chart's first CR forces the entry.
+  `@bootstrap` = installed by terraform/Talos before flux runs.
+- **Transitive vs direct**: CRD providers and references need only be
+  reachable through `dependsOn`; the tetragon gate (`security-config`, or
+  `security` for a group `security-config` itself depends on) must be a
+  direct edge — readable at each group, and immune to someone trimming an
+  intermediate edge.
+- **Graph errors short-circuit**: dangling names and cycles print first and
+  skip the content checks (closure over a cycle is meaningless). A
+  dangling name is the root-trim landmine — the Kustomization object must
+  exist, ready or not.
+- **Reference matching is text-based for StorageClass and ClusterIssuer**
+  (`storageClass(Name): <name>` / `cert-manager.io/cluster-issuer: <name>`
+  anywhere in the build, helm values in ConfigMaps included — that's how
+  it catches a chart's PVC), structured for the rest. References to
+  objects no group renders are ignored, except namespaces: a namespace no
+  group renders and terraform doesn't own (`kube-system`, `flux-system`,
+  `default`) FAILs.
+- A kustomize build failure is exit 2 (the build would wedge flux too —
+  `dryrun_check` is the per-object diagnosis).
 
 ### `helm_verify`
 
@@ -197,6 +235,11 @@ check the sync container (stopped?) and storage container (rustfs down?). A
   not failure. The unanchored dependency-wait match cost a debugging round
   when an anchored regex aborted mid-cascade (cmdshift/platform#58
   session).
+- **Only Ready=False can be a failure** — Ready=Unknown
+  (`Reconciliation in progress`) is pending. The classifier once ignored
+  the status and aborted poll 1 of a fresh rebuild the moment a lone
+  first-wave group (`security`, with everything else dependency-waiting on
+  `security-config`) was mid-install.
 - Default 42 polls is sized for the fresh-rebuild worst case (~10m).
   **Interactive reality check**: a single-group change is green within ~5
   polls (~1m); pending past ~8 polls is almost always **failing, not slow**
@@ -472,6 +515,16 @@ cmdshift/platform#28, cmdshift/platform#60).
   `tetra -o json` are the event surfaces; log sinks never see them.
 - The probe pod is deleted on exit; a crashed run leaves
   `tetragon-probe-<pid>` in flux-system.
+- **The probe proves the policy, not every image**: its busybox image
+  hardlinks every applet, so `/bin/sh` reaches the hook as `/bin/sh`. The
+  hook matches the RESOLVED path, so an image whose `/bin/sh` is a symlink
+  (alpine: `-> /bin/busybox`) can survive while the probe dies — the flux
+  controllers did until `/bin/busybox` joined the lists. For a new image
+  family, also `kubectl exec <pod> -- /bin/sh -c true` into a running pod
+  (expect 137).
+- An `Exists`-only selector (`exec-deny-list-backups-jobs`) yields no probe
+  label — the probe lands out of scope and reads exit 0 / NPOST 0; that is
+  the known limitation, not a regression.
 
 ### `cilium_test`
 
