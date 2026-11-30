@@ -13,7 +13,7 @@ TracingPolicies, the namespace ResourceQuota, and the VPAs for the [security](..
 
 - **Ordering**: dependsOn `security` (the TracingPolicy CRDs are operator-managed, so CRs reconcile after the operator) and `autoscaling` (VPA CRDs).
 - **Modes**: `exec-inventory`, `privileges-raise`, and `bpf-activity` only observe (Post actions or none, no `policy-mode` option); `kernel-modules`, `sensitive-host-paths`, and the 13 `exec-deny-list-*` policies carry `policy-mode: enforce`.
-- **Alerts**: `tetragon_enforcement_kill` covers `kernel-modules|exec-deny-list-.*|sensitive-host-paths`; `tetragon_tracingpolicy_load_failed` covers load errors ([observability-config README](../observability-config/README.md)).
+- **Alerts**: `tetragon_enforcement_kill` covers `kernel-modules|exec-deny-list-.*|sensitive-host-paths`; `tetragon_tracingpolicy_load_failed` covers load errors; `bpf_activity` (O2 SQL detector on `k8s_logs`) covers `bpf-activity` events outside kube-system/security ([observability-config README](../observability-config/README.md)).
 
 ## quotas
 
@@ -68,12 +68,12 @@ TracingPolicies, the namespace ResourceQuota, and the VPAs for the [security](..
 
 ### Traps
 
-- **No podSelector**: it is cluster-wide over all processes, so by the export-sink trap its events reach tetra gRPC only, not O2 ([security README](../security/README.md) `## tetragon policies`).
 - **Arg types must match the BTF-declared type** or every agent load logs a pre-validation warning; the CRD enum spells the unsigned-long type `ulong`, not `unsigned long` (`cr_validate` catches it).
 
 ### Facts
 
-- **Monitor**: BPF program loads, perf_event, bpffs, map creation; expected actors are cilium and tetragon only. `security_bpf_map_alloc` (before Linux 6.9) and `security_bpf_map_create` (6.9+) both carry `ignore.callNotFound`, since one is always missing.
+- **Pod-filtered** (`podSelector: matchLabels: {}`, the exec-inventory shape) so its events reach O2 with pod attribution; expected actors are cilium (kube-system, exporter-dropped) and tetragon (security ns, excluded from the detector). Measured steady-state O2 volume: 0 events over the first hour after the pod filter landed (gRPC-side saw only the ~185-event reload burst), so the conditional `NotIn [tetragon]` selector stays unapplied. End-to-end export proven live: a shell-free probe pod in `storage` (GNU `find`+`head` on a bpffs pin — no shell, so deny-shell-entrypoint scope doesn't bite; throwaway PolicyException, deleted after) fired `security_file_permission` MAY_READ on `/sys/fs/bpf` and landed pod-attributed in O2, which fired `bpf_activity`. Note the exporter can lag a freshly registered FILTERID by tens of minutes (probes at +65/+77 min post-reload did not export, +82 min did) — don't call a new filter dead until the exporter has had time.
+- **Monitor**: BPF program loads, perf_event, bpffs, map creation; expected actors are cilium and tetragon only. `security_bpf_map_alloc` (before Linux 6.9) and `security_bpf_map_create` (6.9+) both carry `ignore.callNotFound`, since one is always missing. `bpf_activity` (O2 SQL detector on `k8s_logs`) covers its events outside kube-system/security ([observability-config README](../observability-config/README.md)).
 
 ## exec-deny-list
 

@@ -15,6 +15,7 @@ configMapGenerator:
       - velero-backup-stale.json=streams/velero-backup-stale.json
   - name: openobserve-sync-alerts
     files:
+      - bpf-activity.json=alerts/bpf-activity.json
       - cilium_datapath_fast_burn.json=alerts/cilium_datapath_fast_burn.json
       - cilium_datapath_slow_burn.json=alerts/cilium_datapath_slow_burn.json
       - deployment_replica_mismatch.json=alerts/deployment_replica_mismatch.json

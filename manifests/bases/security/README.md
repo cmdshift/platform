@@ -64,6 +64,7 @@ Tetragon (runtime enforcement, eBPF) plus [security-config](../security-config/R
 - **`tetragon_probe` derives its probe label from the policy's first `In` value** and can't express `Exists` (`exec-deny-list-backups-jobs`); scope-check the derived label before trusting a 0.
 - **CRD 1.7.1 shapes**: no `Kube` namespace matcher (scope by `podSelector`, one policy per namespace or disjoint label group); the Override error field is `argError` (`errno` fails `cr_validate` with `unknown field`); `spec.options` is a list of `{name, value}`, and `policy-mode` takes `enforce`/`monitor` (`enforcement`/`monitor_only` load_error on every agent while flux apply succeeds).
 - **Arg types must match the BTF type**: `type: file` on `security_bprm_check` passes `cr_validate`, logs a load-time "validation warning" ("type (struct linux_binprm *) does not match spec type (file)"), and never enforces; `linux_binprm` works. After loading any kprobe policy, grep agent logs for `validation warning` and confirm NENFORCE > 0 with a live probe.
+- **A freshly registered FILTERID lags its export to O2 by tens of minutes**: events visible on raw gRPC (`tetra getevents`) immediately after a policy edit that arms a filter may not reach O2 for an hour+ — a zero-row O2 query inside that window proves nothing; check gRPC first, or wait past the lag before declaring the export path dead.
 
 ### Facts
 
