@@ -2,6 +2,10 @@
 
 Narrative log of the platform's evolution, newest first. Dated learnings, incident stories, and decision history live here; durable procedures live in `runbooks/local/`, timeless per-group decisions in `manifests/bases/*/README.md`, and landmines in `.agents/skills/`. Issue/PR references use the `cmdshift/platform#N` form.
 
+## 2026-11-29 (flux-system stays in the kyverno webhook exclusion — recorded as the deliberate posture decision — cmdshift/platform#274)
+
+- **flux-system remains excluded from kyverno admission (Option B)**: kyverno is flux-deployed, so Deny (fail-closed `failurePolicy`) on the flux controllers is a mutual heal loop — a denied or unreachable webhook leaves flux unable to heal kyverno — and `policies` is chart-enforced excluded regardless (self-deadlock); in both namespaces ValidatingPolicies are report-only (background scans write PolicyReports within 1h) with the tetragon exec deny-lists (`exec-deny-list-flux-system`, `exec-deny-list-policies`) as the runtime backstop. Recorded in the policies README `## kyverno`; the `deny-shell-entrypoint` scope statement in the policies-config README made honest; cloud note added (cmdshift/platform#274).
+
 ## 2026-11-29 (kyverno values: global-nested feature blocks deleted, JSON logging applied for real — cmdshift/platform#273)
 
 - **`kyverno-values.yaml` no longer nests feature keys under `global:`** — the chart reads them from `features.*`, so `logging`, `admissionReports`, `deferredLoading`, `backgroundScan`, and `reporting` were silently ignored (live args ran chart defaults: `--loggingFormat=text`, `--backgroundScanWorkers=2`, `--admissionReports=true`, full `--enableReporting`): the fix keeps `logging.format: json` (moved under `features:`, applied for real so O2 reads structured kyverno logs) and deletes the other four — a mechanical move would have applied `reporting.validate: false` and `admissionReports.enabled: false`, stopping the validate PolicyReports that `policy_report` and the background-scan tripwire read — leaving `global.image.registry: ghcr.io` as the only `global:` key (cmdshift/platform#273).
