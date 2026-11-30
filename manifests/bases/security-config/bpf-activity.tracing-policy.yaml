@@ -3,6 +3,8 @@ kind: TracingPolicy
 metadata:
   name: bpf-activity
 spec:
+  podSelector:
+    matchLabels: {}
   kprobes:
     - call: bpf_check
       syscall: false

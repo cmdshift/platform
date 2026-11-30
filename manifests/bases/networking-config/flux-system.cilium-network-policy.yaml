@@ -15,13 +15,6 @@ spec:
     - toEndpoints:
         - matchLabels:
             io.kubernetes.pod.namespace: flux-system
-    - toEndpoints:
-        - matchLabels:
-            io.kubernetes.pod.namespace: observability
-      toPorts:
-        - ports:
-            - port: "9093"
-              protocol: TCP
     - toEntities:
         - world
       toPorts:

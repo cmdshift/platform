@@ -56,7 +56,7 @@ kubectl get hr <name> -o jsonpath='{.status.lastAttemptedConfigDigest}'   # belt
 ## Wedged finalizer
 
 - **HR deletion hangs on `finalizers.fluxcd.io`**: the uninstall is stuck (e.g. a `kyverno-scale-to-zero` hook retrying against already-deleted deployments). Clearing the finalizer skips the uninstall: `kubectl patch hr <name> -n <ns> --type=merge -p '{"metadata":{"finalizers":null}}'`. Safe when the rest is namespace-scoped garbage dying with the old namespace (helm-controller never GCs chart CRDs); first check cluster-scoped objects (webhook configs) survive or get recreated.
-- **Uninstall wedged on failed uninstall-remediation hooks** ("Could not determine release state"): kyverno denied the chart's pre-delete/add-finalizer hook jobs, so uninstall remediation failed. Suspend the HR → `kubectl -n <ns> delete secrets sh.helm.release.v1.<release>.*` → resume (flux re-installs fresh; repeat as needed). A release left deployed by the hook race: `helm uninstall <release> -n <ns>` finishes it. Root fix: size the hook jobs (`adopt-chart` skill, admission compliance).
+- **Uninstall wedged on failed uninstall-remediation hooks** ("Could not determine release state"): kyverno denied the chart's pre-delete/add-finalizer hook jobs, so uninstall remediation failed. Suspend the HR → `kubectl -n <ns> delete secrets sh.helm.release.v1.<release>.*` → resume (flux re-installs fresh; repeat as needed). A release left deployed by the hook race: `helm uninstall <release> -n <ns>` finishes it. Root fix: size the hook jobs (`adopt-chart` skill, Admission, network, runtime surfaces).
 
 ## Context
 

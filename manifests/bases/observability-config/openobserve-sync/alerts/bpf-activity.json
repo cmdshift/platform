@@ -1,0 +1,37 @@
+{
+  "name": "bpf_activity",
+  "stream_type": "logs",
+  "stream_name": "k8s_logs",
+  "is_real_time": false,
+  "query_condition": {
+    "type": "sql",
+    "conditions": null,
+    "sql": "SELECT CAST(body->'process_kprobe'->'process'->'pod'->'namespace' AS VARCHAR) AS ns, CAST(body->'process_kprobe'->'process'->'binary' AS VARCHAR) AS binary, COUNT(*) AS cnt FROM \"k8s_logs\" WHERE k8s_container_name = 'export-stdout' AND body->'process_kprobe'->'policy_name' IS NOT NULL AND CAST(body->'process_kprobe'->'policy_name' AS VARCHAR) = 'bpf-activity' AND CAST(body->'process_kprobe'->'process'->'pod'->'namespace' AS VARCHAR) NOT IN ('kube-system', 'security') GROUP BY ns, binary HAVING cnt > 0",
+    "promql": null,
+    "promql_condition": null,
+    "aggregation": null,
+    "vrl_function": null,
+    "search_event_type": null,
+    "multi_time_range": []
+  },
+  "trigger_condition": {
+    "period": 10,
+    "operator": ">=",
+    "threshold": 1,
+    "frequency": 5,
+    "cron": "",
+    "frequency_type": "minutes",
+    "silence": 60,
+    "timezone": "UTC",
+    "tolerance_in_secs": null,
+    "align_time": true
+  },
+  "destinations": ["email"],
+  "context_attributes": {},
+  "row_template": "Namespace: {ns} | binary: {binary} | events: {cnt}",
+  "row_template_type": "String",
+  "description": "Critical: bpf-activity (tetragon monitor) saw BPF activity in unexpected namespace(s) — expected in-cluster actors are cilium (kube-system, exporter-dropped) and tetragon (security) only; investigate the named pod with tetra getevents -o json (cmdshift/platform#276)",
+  "enabled": true,
+  "tz_offset": 0,
+  "creates_incident": false
+}

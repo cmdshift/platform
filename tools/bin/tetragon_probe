@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 # Tetragon enforcement probe: verifies a deny-list policy actually kills.
-#   tetragon_probe <policy-name>
+#   tetragon_probe <policy-name> [--all-values]
 # The documented ritual (security/README.md "collateral check", flip gates):
 # schedule a probe pod that matches the policy's
 # podSelector, exec /bin/sh inside it, expect the enforcement kill, and read
 # the BPF counters before/after.
 #
 # What this automates:
-#   - the probe label is derived from the TracingPolicy's OWN podSelector
-#     (flux-system pods carry only app=<controller>, so the probe must copy
-#     the exact key/value or it lands out of scope silently);
+#   - the probe labels come from the TracingPolicy's OWN podSelector: every
+#     matchLabels entry plus the In-expression value(s). Default probes the
+#     first In value; --all-values probes each value of the (single) In
+#     expression in turn with a per-value verdict table — a widened
+#     selector's new value is the thing to prove;
+#   - the policy's FILTERID is printed; 0 = no filter armed, events never
+#     reach the export sink while enable-policy-filter (the podSelector
+#     trap);
 #   - the probe is PINNED to the same node as the queried agent via nodeName
 #     — NPOST/NENFORCE are per-node counters, a mismatched node reads 0;
 #   - a random local port (22000-22999, disjoint from the query tools'
@@ -24,7 +29,8 @@
 #     noise — the checked surfaces are the exit code, the tetra counters,
 #     and tetragon_policy_events_total.
 #
-# Output: exec exit code, NPOST/NENFORCE/NMONITOR deltas, metric delta.
+# Output: per-value exec exit codes, NPOST/NENFORCE/NMONITOR per probe,
+#   FILTERID, and the tetragon_policy_events_total delta.
 #   exit 137 + NENFORCE +1 = enforcement kill confirmed
 #   exit 0  = no match / policy in monitor (check NMONITOR delta)
 #   exit 255 with "exec: errno" = Override(EACCES)
@@ -33,8 +39,8 @@
 #     to ~60s); the immediate check is the exit code + tetra counters.
 #   - bprm_check kill events are pod-less: that metric and `tetra -o json`
 #     are the event surfaces; log sinks never see them.
-#   - The probe pod is deleted on exit; a crashed run leaves
-#     tetragon-probe-<pid> in flux-system.
+#   - Probe pods are deleted between values and on exit; a crashed run can
+#     leave tetragon-probe-<pid>-<n> pods in flux-system.
 #   - The probe proves the policy, not every image: busybox hardlinks every
 #     applet, so /bin/sh reaches the hook as /bin/sh. The hook matches the
 #     RESOLVED path, so an image whose /bin/sh is a symlink (alpine:
@@ -43,8 +49,12 @@
 #     family, also `kubectl exec <pod> -- /bin/sh -c true` into a running
 #     pod (expect 137).
 #   - An Exists-only selector (exec-deny-list-backups-jobs) yields no probe
-#     label: the probe lands out of scope and reads exit 0 / NPOST 0. That
-#     is the known limitation, not a regression.
+#     label: the probe lands out of scope and reads exit 0 / NPOST 0. An
+#     empty matchLabels:{} selector matches every pod, so a label-less
+#     probe IS in scope.
+#   - --all-values with more than one In expression exits 2: selector terms
+#     AND, a per-value probe can never match — that shape takes sibling
+#     policies (the LabelSelector AND trap, security README).
 # Exit 0 = probe ran (interpret the numbers), 1 = setup failure, 2 = usage.
 
 set -euo pipefail
@@ -54,7 +64,7 @@ IMAGE=registry.cloud.test/docker/library/busybox:1.37.0
 GRPC_PORT=54321
 
 usage() {
-  echo "usage: tetragon_probe <policy-name>" >&2
+  echo "usage: tetragon_probe <policy-name> [--all-values]" >&2
   exit 2
 }
 
@@ -63,30 +73,82 @@ help() { # print the header comment block
 }
 
 cleanup() {
-  if [ -n "${PROBE_POD:-}" ]; then
-    kubectl -n flux-system delete pod "$PROBE_POD" --wait=false --ignore-not-found >/dev/null 2>&1 || true
-  fi
+  local pod
+  # shellcheck disable=SC2086  # intentional split: accumulated pod-name list
+  for pod in ${PROBE_PODS:-}; do
+    kubectl -n flux-system delete pod "$pod" --wait=false --ignore-not-found >/dev/null 2>&1 || true
+  done
   if [ -n "${PF_PID:-}" ]; then
     kill "$PF_PID" 2>/dev/null || true
   fi
 }
 
-# read the policy's podSelector and derive one matching label (key=value).
-# In-expressions: any value matches; pick the first. matchLabels: first entry.
-probe_label() { # policy
-  kubectl get tracingpolicy "$1" -o json | jq -er '
-    .spec.podSelector // empty
-    | if .matchLabels then
-        (.matchLabels | to_entries[0] | "\(.key)=\(.value)")
-      else
-        ([.matchExpressions[]? | select(.operator == "In")
-          | "\(.key)=\(.values[0])"] | first) // empty
-      end' 2>/dev/null
+ml_labels() { # policy -> "key=value" lines from matchLabels
+  kubectl get tracingpolicy "$1" -o json \
+    | jq -r '.spec.podSelector.matchLabels // {} | to_entries[] | "\(.key)=\(.value)"' 2>/dev/null
+}
+
+in_values() { # policy -> "key=value" per value of every In expression
+  kubectl get tracingpolicy "$1" -o json | jq -r '
+    .spec.podSelector.matchExpressions[]? | select(.operator == "In")
+    | .key as $k | .values[] | "\($k)=\(.)"' 2>/dev/null
+}
+
+in_expr_count() { # policy -> number of In expressions
+  kubectl get tracingpolicy "$1" -o json \
+    | jq -r '[.spec.podSelector.matchExpressions[]? | select(.operator == "In")] | length' 2>/dev/null
+}
+
+build_variants() { # policy all_values -> sets VARIANTS (newline-joined label sets)
+  local policy=$1 all=$2 ml count first
+  ml="$(ml_labels "$policy")"
+  count="$(in_expr_count "$policy")"
+  if [ "$all" -eq 1 ] && [ "$count" -gt 1 ]; then
+    echo "tetragon_probe: $count In expressions — selector terms AND, a per-value probe can never match; that shape takes sibling policies" >&2
+    exit 2
+  fi
+  if [ "$all" -ne 1 ]; then
+    first="$(in_values "$policy" | head -n 1)"
+    if [ -n "$ml" ] && [ -n "$first" ]; then VARIANTS=("$ml"$'\n'"$first")
+    elif [ -n "$ml" ]; then VARIANTS=("$ml")
+    else VARIANTS=("$first"); fi
+    return
+  fi
+  VARIANTS=()
+  while IFS= read -r first; do
+    if [ -n "$ml" ]; then VARIANTS+=("$ml"$'\n'"$first"); else VARIANTS+=("$first"); fi
+  done < <(in_values "$policy")
+  if [ "${#VARIANTS[@]}" -eq 0 ]; then VARIANTS=("$ml"); fi
+}
+
+variant_desc() { # variant -> one-line description of its label set
+  if [ -z "$1" ]; then echo "<no labels: matches {} selectors, out of scope for Exists>"; return; fi
+  printf '%s' "$1" | tr '\n' ' '
+}
+
+labels_yaml() { # variant -> indented "key: value" pod-manifest lines
+  if [ -n "$1" ]; then
+    printf '%s\n' "$1" \
+      | awk '{ i = index($0, "="); print "    " substr($0, 1, i-1) ": " substr($0, i+1) }'
+  fi
 }
 
 tetra_counters() { # policy -> "NPOST NENFORCE NMONITOR"
   tetra --server-address "localhost:$LOCAL_PORT" tracingpolicy list 2>/dev/null \
     | awk -v p="$1" '$2 == p {print $(NF-2), $(NF-1), $NF}'
+}
+
+tetra_filterid() { # policy -> FILTERID (4th column of the compact list)
+  tetra --server-address "localhost:$LOCAL_PORT" tracingpolicy list 2>/dev/null \
+    | awk -v p="$1" '$2 == p {print $4}'
+}
+
+counter_delta() { # before after field -> delta of that 1-based field (empty -> 0)
+  awk -v a="$1" -v b="$2" -v f="$3" 'BEGIN {
+    if (a == "" || b == "") { print 0 } else {
+      split(a, x, " "); split(b, y, " "); print y[f] - x[f]
+    }
+  }'
 }
 
 metric_value() { # policy -> tetragon_policy_events_total sum (empty -> 0)
@@ -130,9 +192,10 @@ grpc_forward() { # agent — sets LOCAL_PORT / PF_PID; one restart on a dead kub
     echo "tetragon_probe: gRPC forward never became ready" >&2; exit 1; }
 }
 
-run_probe() { # policy label node — sets PROBE_POD / RC
-  local policy=$1 label=$2 node=$3
-  PROBE_POD="tetragon-probe-$$"
+run_probe() { # node idx variant — sets RC, records the pod name
+  local node=$1 idx=$2 variant=$3 i
+  PROBE_POD="tetragon-probe-$$-$idx"
+  PROBE_PODS="$PROBE_PODS $PROBE_POD"
   cat <<EOF | kubectl apply -f - >/dev/null
 apiVersion: v1
 kind: Pod
@@ -140,7 +203,7 @@ metadata:
   name: $PROBE_POD
   namespace: flux-system
   labels:
-$( [ -n "$label" ] && echo "    $(echo "$label" | cut -d= -f1): $(echo "$label" | cut -d= -f2-)" )
+$(labels_yaml "$variant")
 spec:
   nodeName: $node
   restartPolicy: Never
@@ -169,39 +232,61 @@ EOF
   kubectl -n flux-system exec "$PROBE_POD" -- /bin/sh -c "echo probe" || RC=$?
 }
 
-report() { # policy before after base_metric end_metric node
-  local policy=$1 before=$2 after=$3 base_metric=$4 end_metric=$5 node=$6
+tetragon_probe() {
+  case "${1:-}" in -h|--help) help; exit 0 ;; esac
+  local policy=${1:-}
+  [ -n "$policy" ] || usage
+  case "$policy" in -*) usage ;; esac
+  local all_values=0
+  if [ $# -ge 2 ]; then
+    [ "$2" = "--all-values" ] || usage
+    all_values=1
+  fi
+  [ $# -le 2 ] || usage
+  local before after base_metric end_metric idx prev mode
+  PROBE_PODS=""
+  trap cleanup EXIT
+
+  check_prereqs "$policy"
+  build_variants "$policy" "$all_values"
+  mode=""
+  [ "$all_values" -eq 1 ] && mode=" (--all-values)"
+  echo "policy: $policy  probe variant(s): ${#VARIANTS[@]}$mode"
+
+  find_agent
+  echo "agent: $AGENT on node $NODE"
+  grpc_forward "$AGENT"
+
+  before="$(tetra_counters "$policy")"
+  [ -n "$before" ] || { echo "tetragon_probe: policy not loaded on $NODE" >&2; exit 1; }
+  FILTERID="$(tetra_filterid "$policy")"
+  echo "filter id: ${FILTERID:-<none>}"
+  if [ "${FILTERID:-0}" = "0" ]; then
+    echo "  WARNING: FILTERID 0 — no policy filter armed; events never reach the export sink (podSelector trap)"
+  fi
+  base_metric="$(metric_value "$policy")"
+
   echo "---"
-  echo "exec exit code: $RC   (137 = Sigkill, 255+errno = Override, 0 = no match / monitor)"
-  echo "tetra counters (NPOST NENFORCE NMONITOR): before [$before] after [$after]"
+  prev="$before"
+  idx=0
+  local v
+  for v in "${VARIANTS[@]}"; do
+    idx=$((idx + 1))
+    run_probe "$NODE" "$idx" "$v"
+    sleep 2
+    after="$(tetra_counters "$policy")"
+    echo "variant $idx [$(variant_desc "$v")]: exec exit $RC   (137 = Sigkill, 255+errno = Override, 0 = no match / monitor)"
+    echo "  counters (NPOST NENFORCE NMONITOR): [$prev] -> [$after]  NENFORCE delta $(counter_delta "$prev" "$after" 2)"
+    kubectl -n flux-system delete pod "$PROBE_POD" --wait=false --ignore-not-found >/dev/null 2>&1 || true
+    prev="$after"
+  done
+  end_metric="$(metric_value "$policy")"
+  echo "---"
   if [ -n "$base_metric" ] && [ -n "$end_metric" ]; then
     echo "tetragon_policy_events_total: $base_metric -> $end_metric"
   else
     echo "tetragon_policy_events_total: unavailable (prometheus down?) — tetra counters are the check"
   fi
-}
-
-tetragon_probe() {
-  case "${1:-}" in -h|--help) help; exit 0 ;; esac
-  [ $# -eq 1 ] || usage
-  local policy=$1 label node before after base_metric end_metric
-  trap cleanup EXIT
-
-  check_prereqs "$policy"
-  LABEL="$(probe_label "$policy" || true)"
-  echo "policy: $policy  probe label: ${LABEL:-<none>}"
-  find_agent
-  echo "agent: $AGENT on node $NODE"
-  grpc_forward "$AGENT"
-
-  BEFORE="$(tetra_counters "$policy")"
-  [ -n "$BEFORE" ] || { echo "tetragon_probe: policy not loaded on $NODE" >&2; exit 1; }
-  BASE_METRIC="$(metric_value "$policy")"
-  run_probe "$policy" "$LABEL" "$NODE"
-  sleep 2
-  AFTER="$(tetra_counters "$policy")"
-  END_METRIC="$(metric_value "$policy")"
-  report "$policy" "$BEFORE" "$AFTER" "$BASE_METRIC" "$END_METRIC" "$NODE"
 }
 
 tetragon_probe "$@"

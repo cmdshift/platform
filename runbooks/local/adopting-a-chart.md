@@ -25,6 +25,8 @@ The `adopt-chart` skill holds the procedure (import, size check, admission, patc
 - **Security-context knobs differ per chart, even within one upstream repo**: one chart exposes `securityContext`/`containerSecurityContext` values while its sibling needs `podTemplate.merge`/`container.merge`.
 - **No-USER images** need an explicit `runAsUser` (65534) for `runAsNonRoot`; local-path PVCs are 0777, so a file store stays writable.
 - **Non-idempotent debug pods**: a bootstrap script testing `[ -s file ]` misses symlinks, so `ln` aborts a `-ec` script and the pod crash-loops on restart. Disable a debug-only pod instead of carrying a command override.
+- **Chart pod labels aren't guaranteed**: strimzi ships legacy labels with no `app.kubernetes.io/instance`, so `exec-deny-list-datastores` would have silently missed its pods — check the rendered pod template labels against the deny-list selector on every adoption. Adding the label via values exposed the opposite trap: the operator's entrypoint execs `env → bash → cluster_operator_run.sh`, and enforcement killed it at startup (same-second exit 137, empty logs). A shell-entrypoint chain can't stay in an interpreter-killing deny-list; the strimzi exclusion rationale lives in the security-config README.
+- **A chart's secondary pods are admission-checked too**: velero's kopia repo-maintenance Jobs render with no resources and no securityContext knob, and the velero PolicyException didn't cover them — the Jobs were never created, silently. Render the chart's Job objects (install and uninstall) and check each against the exceptions and the quota.
 
 ## Patching what values can't express
 
