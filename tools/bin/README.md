@@ -38,7 +38,7 @@ Helper scripts for this repo's repeated plumbing. `direnv` puts this directory o
 | `request_audit` | usage-vs-requests table, memory + CPU (scheduling side) |
 | `vpa_recs` | VPA recommendations vs current requests (sizing evidence) |
 | `policy_report` | PolicyReport summary + stale-report detection (`--clean` deletes them) |
-| `tetragon_probe` | prove a deny-list TracingPolicy kills: labeled probe pod + counter deltas |
+| `tetragon_probe` | prove a deny-list TracingPolicy kills: labeled probe pods + counter deltas + FILTERID (`0` warns); `--all-values` probes every In-selector value |
 | `prometheus_query` | PromQL against O2, port-forward handled; explicit ranges, `-a` alert states |
 | `metrics_summary` | post-scrape-change gate: per-family up-target counts |
 | `log_query` | O2 SQL log search, port-forward handled |
