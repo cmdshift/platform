@@ -99,7 +99,7 @@ TracingPolicies, the namespace ResourceQuota, and the VPAs for the [security](..
 | `exec-deny-list-flux-system` | helm/kustomize/notification/source controllers | `app` In (add future controllers) |
 | `exec-deny-list-policies` | kyverno | instance `kyverno` |
 | `exec-deny-list-secrets` | external-secrets | instance `external-secrets` |
-| `exec-deny-list-access` | hubble-auth-proxy (openobserve-auth-proxy is not listed) | instance In `hubble-auth-proxy` |
+| `exec-deny-list-access` | hubble-auth-proxy + openobserve-auth-proxy | instance In `hubble-auth-proxy`, `openobserve-auth-proxy` |
 | `exec-deny-list-certificates` | cert-manager | instance `cert-manager` |
 | `exec-deny-list-datastores` | cnpg and valkey operators | instance In `cloudnative-pg`, `valkey-operator` |
 | `exec-deny-list-security` | tetragon agent + operator | instance In `tetragon`, `tetragon-operator` |
