@@ -178,7 +178,7 @@ What a cloud cluster does differently from the local Talos-in-Docker cluster, on
 
 ### Facts
 
-- **JSON logging**: the knob is `features.logging.format: json`. The local values nest it under `global:`, where the chart ignores it, so kyverno logs text ([policies](../../bases/policies/README.md) `## kyverno`). Set it under `features:` in the cloud values, deciding `reporting` and `admissionReports` per key (they gate the validate PolicyReports).
+- **JSON logging**: the knob is `features.logging.format: json` (top-level `logging:`, `config.logging:`, and `global.logging:` render `text`); the local values set it under `features:` ([policies](../../bases/policies/README.md) `## kyverno`). Leave the report-gating keys (`reporting`, `admissionReports`) at the chart defaults — defaults keep the validate PolicyReports flowing.
 - **Commented markers**: the `# hostNetwork: true # remove in the cloud` lines in `clusters/local/policies/kyverno-values.yaml` are commented out; controllers run on the pod network, so there is no cloud action.
 - **`policies` PSS labels** come from a local overlay patch (`clusters/local/namespaces/policies-pss-labels.patch.yaml`); the cloud inherits the label-free base namespace.
 - **The webhook namespace exclusion** (kube-system, kube-public, kube-node-lease, flux-system, policies) carries over with the values, and with it the kube-system PDB rule (`## pod-disruption-budgets`).

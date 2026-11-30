@@ -26,7 +26,6 @@ Kyverno, the admission policy engine, plus [policies-config](../policies-config/
 
 - **Controllers run on the pod network**: the `# hostNetwork: true # remove in the cloud` lines in `clusters/local/policies/kyverno-values.yaml` are commented out, and live pods carry 10.244.x IPs. Webhook reachability comes from the `policies` CNP (`kube-apiserver`/`host`/`remote-node` → 9443, 443), not host networking.
 - **Values nesting is silent**: `admissionController.container.resources` is nested (unlike background/cleanup/reports); `config.webhooks` is a map (a list is dropped by the helm merge); JSON logging is `features.logging.format: json` (top-level `logging:`, `config.logging:`, and `global.logging:` render `text`).
-- **The values file nests `logging`, `admissionReports`, `deferredLoading`, `backgroundScan`, and `reporting` under `global:`**, where the chart ignores them: live args show `--loggingFormat=text`, `--backgroundScanWorkers=2`, `--admissionReports=true`, full `--enableReporting`. Moving them under `features:` also applies `reporting.validate: false` and `admissionReports.enabled: false`, which would stop the validate PolicyReports that `policy_report` and the background-scan tripwire read.
 - **The default registry fails through the pull-through cache**: reg.kyverno.io is a vanity proxy of ghcr (token realm `ghcr.io/token`) and angos serves a 404 (`angos_pull_through_total` miss), so `global.image.registry: ghcr.io` (same content).
 
 ### Facts

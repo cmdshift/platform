@@ -2,21 +2,11 @@ features:
   policyExceptions:
     enabled: true
     namespace: policies
+  logging:
+    format: json
 global:
   image:
     registry: ghcr.io
-  logging:
-    format: json
-  admissionReports:
-    enabled: false
-  deferredLoading:
-    enabled: false
-  backgroundScan:
-    enabled: true
-    backgroundScanWorkers: 1
-    backgroundScanInterval: 1h
-  reporting:
-    validate: false
 config:
   resourceFiltersInclude:
     - "[*/*,policies,*]"
