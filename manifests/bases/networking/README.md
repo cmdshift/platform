@@ -43,4 +43,4 @@ Cilium: the CNI, the Gateway API controller, wireguard encryption, and hubble. T
 - **Agent**: requests 100m/512Mi, limits 1000m/768Mi. CPU: 12h P99 85m with 7.5% of CFS periods throttled at a 50m request (eBPF and encryption bursts); 21.8% throttled at a 200m limit. Memory: agents run 296-351Mi, the busiest node 368Mi steady with the auth-proxy Gateway L7 routes. 512Mi ≈ 1.4× that node and the limit is 1.5×; a 672Mi limit OOM-killed it (`pod_oom_killed` mails via mailpit).
 - **Envoy**: 64Mi request; steady ~25Mi, connectivity-test L7 traffic pushed a busy node to ~69Mi.
 - **Operator**: 200m CPU limit (7.3% of CFS periods throttled at 40m).
-- **hubble-ui**: backend/frontend CPU limits 200m/100m (13.6% / 33% of CFS periods throttled at 100m / 20m).
+- **hubble-ui**: backend/frontend CPU limits 400m/100m (at 100m/20m they throttled 13.6%/33%; at 200m the backend still throttled 6.7% over a post-rebuild window — startup-ramp bursts, steady state 1.4% with P99 1.2m — and rebuilds recur every few days, so the limit doubled instead of waiting out a 7d window). Requests stay lean 10m.

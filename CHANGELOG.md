@@ -2,6 +2,10 @@
 
 Narrative log of the platform's evolution, newest first. Dated learnings, incident stories, and decision history live here; durable procedures live in `runbooks/local/`, timeless per-group decisions in `manifests/bases/*/README.md`, and landmines in `.agents/skills/`. Issue/PR references use the `cmdshift/platform#N` form.
 
+## 2026-11-30 (hubble-ui backend CPU limit doubled to 400m on post-rebuild-burst evidence — cmdshift/platform#271)
+
+- **The hubble-ui backend CPU limit is 400m (was 200m), request stays lean 10m**: at 200m the backend throttled 6.7% of CFS periods over the post-rebuild window (13.6% at 100m before the previous bump) — the throttle is startup-ramp bursts (steady state 1.4%, P99 ≈ 1.2m, sub-cadence spikes invisible to kubeletstats sampling) and rebuilds recur every few days, so the limit doubled as zero-cost insurance by session decision instead of waiting out the issue's clean 7d window (memory 48Mi/72Mi unchanged — 7d peak 10.7Mi; `vpa` measured 3.1% throttled, under threshold, no change; no bootstrap values copy carries hubble-ui resources). 24h post-change throttle recheck from the 01:27Z rollout pending (cmdshift/platform#271).
+
 ## 2026-11-30 (flux-system netpol drops the dead :9093 egress rule — cmdshift/platform#277)
 
 - **The flux-system CiliumNetworkPolicy's `toEndpoints: observability` + `:9093` egress block is gone**: alertmanager went with the LGTM stack and nothing listens on 9093 anywhere, so the rule only widened flux-system's egress surface and the README bullet misled audits into reading an alerts-to-observability flow that never existed. Flux reconciles clean with kube-apiserver, intra-ns, and `world` :443 egress proven live via forced Git + Helm source pulls (cmdshift/platform#277).
