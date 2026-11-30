@@ -39,6 +39,8 @@ The cluster runs default-deny egress (except kube-system); every workload needs 
 - intra-namespace for peer traffic
 - specific service: `toEndpoints` + `matchLabels: io.kubernetes.pod.namespace: <ns>` + port
 - external companions: `toFQDNs: matchName: ${VAR_FQDN}` + port — the hostname is a `${VAR}` token in the base, with the value in the networking-config Kustomization CR's `postBuild.substitute` (e.g. the backups CNP's `${S3_FQDN}:80` rule; convention: `## ${VAR} tokens` in [manifests/README.md](../../manifests/README.md))
+- ports named in rules are the **post-DNAT `targetPort`**, not the Service port (Service 80 → targetPort 8081): cilium enforces after service translation ([networking-config README](../../manifests/bases/networking-config/README.md) `## default-deny`)
+- gateway-fronted pods need an ingress allow from `reserved:ingress` with no port restriction (the `allow-ingress-proxy-egress` CCNP is load-bearing — without it the L7LB's route→upstream dial 403s), and a rule for the server's ingress doesn't cover the client's egress: default-deny hits both halves of a connection
 
 ## 5. Secrets (if needed)
 
@@ -69,6 +71,15 @@ Operational notes:
 ### Quota-ordering deadlock: the bump the workload needs can't land before the workload
 
 The quota bump for a new workload lives in `<group>-config/`, which `dependsOn: [<group>]` — if the new pods don't fit under the old quota they sit StartError/FailedCreate while the config kustomization waits on a group that can't go Ready. Break the cycle out-of-band: `kubectl apply -f` the two declared quota manifests mid-rollout (the manifests are already the source of truth; flux adopts the identical spec — no drift). Plan the apply as part of any bump-and-adopt change needing its own quota headroom.
+
+### Runtime: the exec deny-list
+
+Admission covers pod specs; the tetragon `exec-deny-list-*` TracingPolicies kill runtime shell execs in the deny-listed namespaces. Both layers move together or the scope story lies.
+
+- A new release in a deny-listed namespace is out of scope until its label joins the policy's selector values — check the scope table ([security-config README](../../manifests/bases/security-config/README.md) `## exec-deny-list scopes`).
+- An entrypoint exec chain that needs a shell can't be in scope: enforcement kills it at startup (strimzi precedent — its `env → bash → script` entrypoint stays out, with coverage carried by admission + exec-inventory instead).
+- The binary list is verbatim `deny-shell-entrypoint`'s: change both in the same edit.
+- Verify scope with `tetragon_probe <policy>` (exit 137, NENFORCE +1).
 
 ## 8. Verify
 
