@@ -2,6 +2,10 @@
 
 Narrative log of the platform's evolution, newest first. Dated learnings, incident stories, and decision history live here; durable procedures live in `runbooks/local/`, timeless per-group decisions in `manifests/bases/*/README.md`, and landmines in `.agents/skills/`. Issue/PR references use the `cmdshift/platform#N` form.
 
+## 2026-11-30 (ClusterSecretStore condition drops the nonexistent objects namespace — cmdshift/platform#278)
+
+- **`main.cluster-secret-store.yaml` `conditions[0].namespaces` no longer lists `objects`**: the namespace went with the seaweedfs/LGTM era and never existed on this cluster, so the condition was dead config that misled readers about which namespaces may use the store. All 10 ExternalSecrets in the remaining five namespaces (flux-system, certificates, observability, backups, access) still resolve, store Ready (cmdshift/platform#278).
+
 ## 2026-11-29 (collector filelog never reads pre-existing content — startup bursts lost on rebuilds — cmdshift/platform#281)
 
 - **The openobserve-collector agent's pod-logs filelog receiver is chart-default `start_at: end`**: it begins at the file tail, so any pod started before its node's collector agent (rebuilds, agent restarts) loses its startup burst in O2 — ~95% of the kyverno admission/background controllers' 2h window on the last rebuild — and an empty O2 log window never proves a pod logged nothing (check `kubectl logs` for pre-agent-start lines). Recorded as a trap in the observability README; the audit receiver's `start_at: end` stays a separate documented decision (cmdshift/platform#281).
