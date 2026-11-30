@@ -2,6 +2,22 @@
 
 Narrative log of the platform's evolution, newest first. Dated learnings, incident stories, and decision history live here; durable procedures live in `runbooks/local/`, timeless per-group decisions in `manifests/bases/*/README.md`, and landmines in `.agents/skills/`. Issue/PR references use the `cmdshift/platform#N` form.
 
+## 2026-11-29 (collector filelog never reads pre-existing content — startup bursts lost on rebuilds — cmdshift/platform#281)
+
+- **The openobserve-collector agent's pod-logs filelog receiver is chart-default `start_at: end`**: it begins at the file tail, so any pod started before its node's collector agent (rebuilds, agent restarts) loses its startup burst in O2 — ~95% of the kyverno admission/background controllers' 2h window on the last rebuild — and an empty O2 log window never proves a pod logged nothing (check `kubectl logs` for pre-agent-start lines). Recorded as a trap in the observability README; the audit receiver's `start_at: end` stays a separate documented decision (cmdshift/platform#281).
+
+## 2026-11-29 (policies namespace PSS patch deleted — the unlabeled default is privileged anyway — cmdshift/platform#279)
+
+- **`policies-pss-labels.patch.yaml` and its kustomization entry are gone**: the overlay patched the namespace to PSS `privileged` enforce/warn for kyverno's hostNetwork era, but the controllers run on the pod network with no host access, and an unlabeled namespace takes the kubelet's default PSS level (enforce `privileged`), so the removal is safe-by-loosening — the base `policies.namespace.yaml` stays label-free and both clusters inherit it; kyverno pods reconcile and admission still enforces with no PSS labels (cmdshift/platform#279).
+
+## 2026-11-29 (flux-system stays in the kyverno webhook exclusion — recorded as the deliberate posture decision — cmdshift/platform#274)
+
+- **flux-system remains excluded from kyverno admission (Option B)**: kyverno is flux-deployed, so Deny (fail-closed `failurePolicy`) on the flux controllers is a mutual heal loop — a denied or unreachable webhook leaves flux unable to heal kyverno — and `policies` is chart-enforced excluded regardless (self-deadlock); in both namespaces ValidatingPolicies are report-only (background scans write PolicyReports within 1h) with the tetragon exec deny-lists (`exec-deny-list-flux-system`, `exec-deny-list-policies`) as the runtime backstop. Recorded in the policies README `## kyverno`; the `deny-shell-entrypoint` scope statement in the policies-config README made honest; cloud note added (cmdshift/platform#274).
+
+## 2026-11-29 (kyverno values: global-nested feature blocks deleted, JSON logging applied for real — cmdshift/platform#273)
+
+- **`kyverno-values.yaml` no longer nests feature keys under `global:`** — the chart reads them from `features.*`, so `logging`, `admissionReports`, `deferredLoading`, `backgroundScan`, and `reporting` were silently ignored (live args ran chart defaults: `--loggingFormat=text`, `--backgroundScanWorkers=2`, `--admissionReports=true`, full `--enableReporting`): the fix keeps `logging.format: json` (moved under `features:`, applied for real so O2 reads structured kyverno logs) and deletes the other four — a mechanical move would have applied `reporting.validate: false` and `admissionReports.enabled: false`, stopping the validate PolicyReports that `policy_report` and the background-scan tripwire read — leaving `global.image.registry: ghcr.io` as the only `global:` key (cmdshift/platform#273).
+
 ## 2026-11-29 (agent-context trim: every agent-facing doc facts-only under byte budgets, agent_lint gates them — cmdshift/platform#272)
 
 - **Every agent-facing doc is facts-only under byte budgets, enforced by `agent_lint`**: README `##` sections ≤3,200 B in the `## <group>`/`## <component>` + `### Traps` → `### Facts` → optional Sizing/Ops layout, SKILL.md ≤6,000 B, AGENTS.md ≤10,000 B, and no issue refs, dates, or history phrasing outside this file — the trim rewrote AGENTS.md, all 25 SKILL.md files, the 3 `.opencode/agents` prompts, every group README, the runbooks, cloud notes and `tools/bin`, deleted `incidents.md` and the ztunnel runbook (dated stories live here; procedures in `runbooks/local/`), dropped `kyverno_unblock`, and taught `agent_lint` the budget/facts checks — because the docs are the agents' working context, and every stale byte or dated story dilutes a rule at read time (cmdshift/platform#272).

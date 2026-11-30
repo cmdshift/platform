@@ -26,14 +26,12 @@ Kyverno, the admission policy engine, plus [policies-config](../policies-config/
 
 - **Controllers run on the pod network**: the `# hostNetwork: true # remove in the cloud` lines in `clusters/local/policies/kyverno-values.yaml` are commented out, and live pods carry 10.244.x IPs. Webhook reachability comes from the `policies` CNP (`kube-apiserver`/`host`/`remote-node` → 9443, 443), not host networking.
 - **Values nesting is silent**: `admissionController.container.resources` is nested (unlike background/cleanup/reports); `config.webhooks` is a map (a list is dropped by the helm merge); JSON logging is `features.logging.format: json` (top-level `logging:`, `config.logging:`, and `global.logging:` render `text`).
-- **The values file nests `logging`, `admissionReports`, `deferredLoading`, `backgroundScan`, and `reporting` under `global:`**, where the chart ignores them: live args show `--loggingFormat=text`, `--backgroundScanWorkers=2`, `--admissionReports=true`, full `--enableReporting`. Moving them under `features:` also applies `reporting.validate: false` and `admissionReports.enabled: false`, which would stop the validate PolicyReports that `policy_report` and the background-scan tripwire read.
 - **The default registry fails through the pull-through cache**: reg.kyverno.io is a vanity proxy of ghcr (token realm `ghcr.io/token`) and angos serves a 404 (`angos_pull_through_total` miss), so `global.image.registry: ghcr.io` (same content).
 
 ### Facts
 
 - **Release**: `kyverno.helm-release.yaml` (`timeout: 10m`), namespace `policies` per the namespace convention. PolicyExceptions are read from there (`features.policyExceptions.namespace: policies`); `config.resourceFiltersInclude: ["[*/*,policies,*]"]` keeps kyverno's own namespace in its engine's scope.
-- **Webhook exclusion** (`config.webhooks.namespaceSelector`): NotIn kube-system, kube-public, kube-node-lease, flux-system, policies.
-- **Namespace PSS `privileged`** comes from the local overlay patch `clusters/local/namespaces/policies-pss-labels.patch.yaml`; the base namespace is label-free ([namespaces README](../namespaces/README.md)).
+- **Webhook exclusion** (`config.webhooks.namespaceSelector`): NotIn kube-system, kube-public, kube-node-lease, flux-system, policies — deliberate, not drift: kyverno is flux-deployed, so Deny (fail-closed `failurePolicy`) on flux pods is a mutual heal loop (a denied or unreachable webhook leaves flux unable to heal kyverno), and `policies` is chart-enforced excluded regardless (self-deadlock: the chart adds its own `NotIn [policies]` to every fine-grained webhook). In those namespaces ValidatingPolicies only report (background scans write PolicyReports within 1h); the runtime backstop is tetragon's exec deny-lists (`exec-deny-list-flux-system`, `exec-deny-list-policies`).
 - **Background scan interval 1h** (live, the chart default): 5m ramped the reports-controller to 5+ cores.
 
 ### Sizing

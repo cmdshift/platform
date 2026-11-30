@@ -20,7 +20,7 @@ Config objects for the [policies](../policies/README.md) group: the 13 Validatin
 ### Facts
 
 - **The 13**: `deny-shell-entrypoint`, `disallow-capabilities-strict`, `disallow-host-namespaces`, `disallow-host-path`, `disallow-host-ports`, `disallow-latest`, `disallow-privilege-escalation`, `disallow-privileged`, `disallow-proc-mount`, `require-graceful-termination`, `require-resource-limits`, `require-run-as-nonroot`, `restrict-seccomp-strict` (file `restrict-seccomp-string.validating-policy.yaml`). Requirements: [policies README](../policies/README.md).
-- **`deny-shell-entrypoint`** bans shells, interpreters, and net/exec tools as an explicit command or argument in flux-system, policies, secrets, access, backups, certificates, datastores, observability, scanning, security, and storage (admission still skips flux-system and policies; see the policies README). The list is the tetragon deny-list's, in lockstep.
+- **`deny-shell-entrypoint`** bans shells, interpreters, and net/exec tools as an explicit command or argument in flux-system, policies, secrets, access, backups, certificates, datastores, observability, scanning, security, and storage. In flux-system and policies it is report-only: admission never denies there (the webhook exclusion, [policies README](../policies/README.md) `## kyverno`), violations surface as background-scan PolicyReports, and the kill layer is the tetragon exec deny-list. The list is the tetragon deny-list's, in lockstep.
 - **`require-graceful-termination`** floors `terminationGracePeriodSeconds` at 5 (`.orValue(30)`: unset passes). Sub-5s is instant-kill in practice; the 1s system agents (cilium, cilium-envoy, hubble-relay, tetragon) are excepted.
 
 ## policy-exceptions
