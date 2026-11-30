@@ -2,6 +2,10 @@
 
 Narrative log of the platform's evolution, newest first. Dated learnings, incident stories, and decision history live here; durable procedures live in `runbooks/local/`, timeless per-group decisions in `manifests/bases/*/README.md`, and landmines in `.agents/skills/`. Issue/PR references use the `cmdshift/platform#N` form.
 
+## 2026-11-29 (collector filelog never reads pre-existing content — startup bursts lost on rebuilds — cmdshift/platform#281)
+
+- **The openobserve-collector agent's pod-logs filelog receiver is chart-default `start_at: end`**: it begins at the file tail, so any pod started before its node's collector agent (rebuilds, agent restarts) loses its startup burst in O2 — ~95% of the kyverno admission/background controllers' 2h window on the last rebuild — and an empty O2 log window never proves a pod logged nothing (check `kubectl logs` for pre-agent-start lines). Recorded as a trap in the observability README; the audit receiver's `start_at: end` stays a separate documented decision (cmdshift/platform#281).
+
 ## 2026-11-29 (policies namespace PSS patch deleted — the unlabeled default is privileged anyway — cmdshift/platform#279)
 
 - **`policies-pss-labels.patch.yaml` and its kustomization entry are gone**: the overlay patched the namespace to PSS `privileged` enforce/warn for kyverno's hostNetwork era, but the controllers run on the pod network with no host access, and an unlabeled namespace takes the kubelet's default PSS level (enforce `privileged`), so the removal is safe-by-loosening — the base `policies.namespace.yaml` stays label-free and both clusters inherit it; kyverno pods reconcile and admission still enforces with no PSS labels (cmdshift/platform#279).
