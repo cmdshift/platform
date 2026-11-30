@@ -64,7 +64,7 @@ The cluster's CiliumNetworkPolicy and CiliumClusterwideNetworkPolicy set, plus t
 
 ### Facts
 
-- **`flux-system`**: ingress from flux-system; egress kube-apiserver, intra-ns, observability :9093, and `world` :443 (Helm, OCI, and Git repos).
+- **`flux-system`**: ingress from flux-system; egress kube-apiserver, intra-ns, and `world` :443 (Helm, OCI, and Git repos).
 - **`kube-system`** (CCNP-exempt; belt and braces): kube-apiserver, host, `world` :53, `remote-node` :4244/:10250 (hubble, kubelet), hubble-relay :4245.
 - **`policies`**: egress kube-apiserver, host, remote-node; ingress from kube-apiserver, host, and remote-node (node and KubePrism paths) to the kyverno webhook :9443/:443, intra-ns, and observability → metrics-port :8000 (the collector scrapes kyverno).
 - **`security`**: kube-apiserver (`tetragon.enableK8sAPI`); host (the agent is hostNetwork, so node-local paths resolve via the host entity); kube-dns :53 with DNS rules, explicit because the agent uses `dnsPolicy: Default` (node resolv.conf), which the CCNP's kube-dns allow doesn't cover. No ingress section: tetra gRPC is loopback-only and never traverses cilium.

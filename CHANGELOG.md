@@ -2,6 +2,10 @@
 
 Narrative log of the platform's evolution, newest first. Dated learnings, incident stories, and decision history live here; durable procedures live in `runbooks/local/`, timeless per-group decisions in `manifests/bases/*/README.md`, and landmines in `.agents/skills/`. Issue/PR references use the `cmdshift/platform#N` form.
 
+## 2026-11-30 (flux-system netpol drops the dead :9093 egress rule — cmdshift/platform#277)
+
+- **The flux-system CiliumNetworkPolicy's `toEndpoints: observability` + `:9093` egress block is gone**: alertmanager went with the LGTM stack and nothing listens on 9093 anywhere, so the rule only widened flux-system's egress surface and the README bullet misled audits into reading an alerts-to-observability flow that never existed. Flux reconciles clean with kube-apiserver, intra-ns, and `world` :443 egress proven live via forced Git + Helm source pulls (cmdshift/platform#277).
+
 ## 2026-11-30 (ClusterSecretStore condition drops the nonexistent objects namespace — cmdshift/platform#278)
 
 - **`main.cluster-secret-store.yaml` `conditions[0].namespaces` no longer lists `objects`**: the namespace went with the seaweedfs/LGTM era and never existed on this cluster, so the condition was dead config that misled readers about which namespaces may use the store. All 10 ExternalSecrets in the remaining five namespaces (flux-system, certificates, observability, backups, access) still resolve, store Ready (cmdshift/platform#278).
