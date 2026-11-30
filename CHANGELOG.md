@@ -2,6 +2,10 @@
 
 Narrative log of the platform's evolution, newest first. Dated learnings, incident stories, and decision history live here; durable procedures live in `runbooks/local/`, timeless per-group decisions in `manifests/bases/*/README.md`, and landmines in `.agents/skills/`. Issue/PR references use the `cmdshift/platform#N` form.
 
+## 2026-11-29 (policies namespace PSS patch deleted — the unlabeled default is privileged anyway — cmdshift/platform#279)
+
+- **`policies-pss-labels.patch.yaml` and its kustomization entry are gone**: the overlay patched the namespace to PSS `privileged` enforce/warn for kyverno's hostNetwork era, but the controllers run on the pod network with no host access, and an unlabeled namespace takes the kubelet's default PSS level (enforce `privileged`), so the removal is safe-by-loosening — the base `policies.namespace.yaml` stays label-free and both clusters inherit it; kyverno pods reconcile and admission still enforces with no PSS labels (cmdshift/platform#279).
+
 ## 2026-11-29 (flux-system stays in the kyverno webhook exclusion — recorded as the deliberate posture decision — cmdshift/platform#274)
 
 - **flux-system remains excluded from kyverno admission (Option B)**: kyverno is flux-deployed, so Deny (fail-closed `failurePolicy`) on the flux controllers is a mutual heal loop — a denied or unreachable webhook leaves flux unable to heal kyverno — and `policies` is chart-enforced excluded regardless (self-deadlock); in both namespaces ValidatingPolicies are report-only (background scans write PolicyReports within 1h) with the tetragon exec deny-lists (`exec-deny-list-flux-system`, `exec-deny-list-policies`) as the runtime backstop. Recorded in the policies README `## kyverno`; the `deny-shell-entrypoint` scope statement in the policies-config README made honest; cloud note added (cmdshift/platform#274).
