@@ -88,6 +88,8 @@ config:
   ZO_S3_BUCKET_NAME: "openobserve"
   ZO_TELEMETRY: "false"
   ZO_MMDB_DISABLE_DOWNLOAD: "true"
+  # app default; the chart values default 200 drops wide from-beginning batches
+  ZO_COLS_PER_RECORD_LIMIT: "1000"
   ZO_MEM_TABLE_MAX_SIZE: "1024"
   ZO_MAX_FILE_RETENTION_TIME: "600"
   ZO_MAX_FILE_SIZE_IN_MEMORY: "256"
