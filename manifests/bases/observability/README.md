@@ -29,15 +29,20 @@ The OpenObserve (O2) stack: the store and UI, two OpenTelemetry collectors, kube
 - **`ZO_PROMETHEUS_ENABLED` defaults to `"false"`** in the chart: `/metrics` serves an empty 200 (not an auth failure: a 401 would flip `up` to 0), so the gateway's `openobserve` job shows `up=1` with `scrape_samples_scraped=0` and no `zo_*` series reach O2. It is `"true"` in `config:` (the key is in the allowlist). Metric names keep the `zo_` prefix on v1.1.2. Some families register on first use: `zo_compact_*` after the first compactor cycle (600s; pending-jobs 300s), `zo_query_memory_cache_{used_bytes,files}` after the first search that loads parquet into the memory cache. Absent is not broken for those; check after a cycle.
 - **`/tmp` emptyDir is required**: O2 writes temp files there under `readOnlyRootFilesystem: true`; without the `extraVolumes` emptyDir, restart and recreate crash.
 - **Graceful replacement only**: never force-delete or live-patch the pod (flux owns the template). A SIGKILLed replacement kills SQLite mid-write and every restart fails replaying the WAL with `stream cache failed: disk I/O error (6410)`; the volume is healthy (a dd test wrote 250MB/s; upstream openobserve/openobserve#14590). Normal churn (helm upgrade, rollout, requestedAt annotate) is safe.
-- **Image host is the real registry**: `o2cr.ai` is a 302 façade to `public.ecr.aws/zinclabs/openobserve`, and angos v1.12.2 doesn't follow cross-registry redirects (a cache miss returns `not found`; no knob). Values use the mapped `ecr` upstream, and `registry_map` (`cluster/local/registry/locals.tf`) deliberately has no o2cr.ai stanza. The same rule holds for any image host that is a redirect façade.
-- **Chart pin**: SQLite metadata migration chains break across chart minor bumps; test a bump on a fork of the PVC first.
 
 ### Facts
 
-- **Shape**: `fullnameOverride: openobserve`, single node (`ZO_LOCAL_MODE`), image `v1.1.2`, distroless (binary `/openobserve`, no shell).
+- **Shape**: `fullnameOverride: openobserve`, single node (`ZO_LOCAL_MODE`), distroless (binary `/openobserve`, no shell). Image `v1.2.0` by explicit `image.oss.tag` pin — chart 1.1.8 pins appVersion v1.1.2, and the pin drops when a chart ships v1.2.x (the image-tags rule: [manifests README](../../README.md) `## Image tags`); the removal condition sits at the value.
 - **Alert delivery**: `ZO_SMTP_*` env to `smtp.cloud.test:25`; `ZO_SMTP_ENCRYPTION: ""` is plain SMTP. `ZO_SKIP_SSRF_CHECKS` is unset because no destination points in-cluster; set it only if one does.
 - **Email destinations**: `{"name", "type": "email", "emails": [...], "template"}` (template optional), with no per-destination SMTP fields. Recipients must be org members; the root user `admin@cloud.test` (one admin identity across rauthy and O2, set in `cluster/local/secrets/locals.tf`) is implicitly one.
 - **Metadata is disposable**: dashboards, alerts, and destinations live in Git and re-sync after pod churn; data lives in rustfs.
+
+## openobserve chart
+
+### Traps
+
+- **Image host is the real registry**: `o2cr.ai` is a 302 façade to `public.ecr.aws/zinclabs/openobserve`, and angos v1.12.2 doesn't follow cross-registry redirects (a cache miss returns `not found`; no knob). Values use the mapped `ecr` upstream, and `registry_map` (`cluster/local/registry/locals.tf`) deliberately has no o2cr.ai stanza. The same rule holds for any image host that is a redirect façade.
+- **Chart pin**: SQLite metadata migration chains break across chart minor bumps; test a bump on a fork of the PVC first. The 1.0.1 → 1.1.8 render-diff was chart-bump metadata, a new report-server Secret (`ZO_REPORT_SERVER_SECRET`), `ZO_SYNTHETICS_ENABLED "true"`, `ZO_GRPC_MAX_MESSAGE_SIZE "32"`, SSRF/profiling/alert-concurrency keys, and 5 config keys moved CM → Secret; volumes, `volumeClaimTemplates`, probes, and securityContext were byte-identical and the minio subchart stays disabled (rustfs is the store).
 
 ## openobserve storage
 
@@ -45,8 +50,8 @@ The OpenObserve (O2) stack: the store and UI, two OpenTelemetry collectors, kube
 
 - **Retention defaults to 3650 days** (`ZO_COMPACT_DATA_RETENTION_DAYS`), a silent disk-full; it is `"10"` (the sizing audits want ≥10d of trend; the rustfs volume's host disk had 168GB free of 230GB). Retention runs inside the compactor (`src/service/compact/retention.rs`), so `ZO_COMPACT_ENABLED` must stay `"true"` or retention is dead.
 - **Cross-device rename kills compaction**: the compactor renames download temp files from `ZO_DATA_TMP_DIR` (default `<data_dir>/tmp/`, on the `/data` PVC) into `ZO_DATA_CACHE_DIR` (the `cache` emptyDir). Across mounts every merge logs `Invalid cross-device link (os error 18)` / `download file to cache err … skip file` and skips its sources. `ZO_DATA_TMP_DIR` is `/var/lib/openobserve-cache/tmp/`, on the cache volume (v1.1.2 skips `.tmp` files at startup and wipes the tmp dir at every start).
-- **The file-list dump is not a rebuild fast path**: with `ZO_COMPACT_FILE_LIST_DUMP_ENABLED` the compactor dumps per-stream file_list entries to `files/{org}/file_list/<stream>_<type>/` parquets and replaces the raw SQLite rows with one pointer row. On v1.1.2 inserted dump entries serve no data for pre-rebuild windows, even though the union path runs (`[FILE_LIST_DUMP …]` log lines).
-- **A fresh instance does not load the file list** (no storage load at startup in v1.1.2). Rebuild recovery is `recover-file-list --insert` per prefix (dump prefix plus per-stream re-lists), run in-pod with `kubectl exec … -- /openobserve recover-file-list …` (`--account ""` is the default account; no writable path beyond `/tmp` needed).
+- **The file-list dump is not a rebuild fast path**: with `ZO_COMPACT_FILE_LIST_DUMP_ENABLED` the compactor dumps per-stream file_list entries to `files/{org}/file_list/<stream>_<type>/` parquets and replaces the raw SQLite rows with one pointer row. Only MERGED dump parquets serve (the Filelist merge stamps the KV min/max the union predicate needs); raw hourly dumps recover as dead 0/0 pointer rows, and the ~8h merge lag makes the newest dumped hours unservable — the recovery procedure and timings: [velero-backups runbook](../../../runbooks/local/velero-backups.md) "OpenObserve data recovery".
+- **A fresh instance does not load the file list** (v1.1.2 and v1.2.0 alike). Rebuild recovery is `recover-file-list --insert` per prefix (dump prefix plus per-stream re-lists), run in-pod with `kubectl exec … -- /openobserve recover-file-list …` (`--account ""` is the default account; no writable path beyond `/tmp` needed).
 
 ### Facts
 
