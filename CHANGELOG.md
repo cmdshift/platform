@@ -2,6 +2,10 @@
 
 Narrative log of the platform's evolution, newest first. Dated learnings, incident stories, and decision history live here; durable procedures live in `runbooks/local/`, timeless per-group decisions in `manifests/bases/*/README.md`, and landmines in `.agents/skills/`. Issue/PR references use the `cmdshift/platform#N` form.
 
+## 2026-11-30 (web_frontend inspect-delay 15s — split request heads misrouted to the reject backend — cmdshift/platform#270)
+
+- **`tcp-request inspect-delay` on the load LB's `web_frontend` is 15s (was 5s)**: a request head stalling past the inspection window passed through unrouted to `http_reject_backend`, whose bare-text `Forbidden` 403 killed long S3 listings mid-walk — the defect-B 403 storm, first misattributed to rustfs IAM for a day (IAM denials are XML `AccessDenied`), and LB log lines can't separate rejects from benign flux-poll 403s (the `hrsp_4xx` reject-counter delta is the discriminator). 15s covers observed stall retransmit sequences; residual >15s stalls still misroute (3 in the re-test window, concurrent clients only). Re-test: 6/6 listing phases clean, zero 403s, full `recover-file-list --insert` rc=0 (2,320s). Load README `## routing` + rustfs-ops fingerprint updated (cmdshift/platform#270).
+
 ## 2026-11-30 (rustfs 1.0.7 GA + rc v0.1.38 — rc du now sizes prefixes — cmdshift/platform#270)
 
 - **The storage and sync Dockerfiles are on `rustfs/rustfs:1.0.7` (GA; was 1.0.0-rc.2) and `rustfs/rc:v0.1.38` (was v0.1.31)**: rc v0.1.38 made `rc du` a recursive live S3 listing by default (prefix sizing works; `--snapshot` returns last-scanner totals and errors rc=5 until the scanner has run since container start; `--fallback` snapshot-first; `--versions` counts historical; directory targets match whole directories), so the "du can't size a prefix, sum from ls" traps in the rustfs-ops skill and the velero-backups runbook are rewritten; `rm --recursive` still no-ops and now prints its own deprecation hint (cmdshift/platform#270).
