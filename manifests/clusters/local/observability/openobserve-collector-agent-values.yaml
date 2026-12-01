@@ -50,11 +50,17 @@ extraVolumes:
     hostPath:
       path: /var/log/audit
       type: DirectoryOrCreate
+  - name: file-storage
+    hostPath:
+      path: /var/lib/openobserve-collector/filestorage
+      type: DirectoryOrCreate
 
 extraVolumeMounts:
   - name: audit-logs
     mountPath: /var/log/audit
     readOnly: true
+  - name: file-storage
+    mountPath: /var/lib/openobserve-collector/filestorage
 
 resources:
   requests:
@@ -110,6 +116,9 @@ config:
         - context: log
           statements:
             - merge_maps(attributes, ParseJSON(body), "upsert") where IsString(body) and IsMatch(body, "^\\s*\\{")
+  extensions:
+    file_storage:
+      directory: /var/lib/openobserve-collector/filestorage
   exporters:
     debug: null
     otlphttp/openobserve_logs:
@@ -131,6 +140,22 @@ config:
     zipkin: null
     otlp: null
     prometheus: null
+    filelog:
+      # preset override: start_at beginning + persisted offsets; story in observability README
+      include:
+        - /var/log/pods/*/*/*.log
+      exclude:
+        - /var/log/pods/observability_openobserve-collector-agent*_*/opentelemetry-collector/*.log
+      start_at: beginning
+      include_file_path: true
+      include_file_name: false
+      retry_on_failure:
+        enabled: true
+      storage: file_storage
+      operators:
+        - type: container
+          id: container-parser
+          max_log_size: 102400
     filelog/audit:
       include:
         - /var/log/audit/kube/*.log
@@ -194,6 +219,7 @@ config:
     k8s_cluster:
       node_conditions_to_report: [Ready, MemoryPressure, DiskPressure, PIDPressure]
   service:
+    extensions: [health_check, file_storage]
     pipelines:
       logs:
         receivers: [filelog]

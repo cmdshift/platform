@@ -1,3 +1,3 @@
-FROM index.docker.io/rustfs/rc:v0.1.31
+FROM index.docker.io/rustfs/rc:v0.1.38
 
 USER root

@@ -27,17 +27,23 @@ The OpenObserve (O2) stack: the store and UI, two OpenTelemetry collectors, kube
 
 - **The config CM is a hardcoded key allowlist**: the `openobserve-standalone` chart silently drops unknown `config.*` keys. Env-only flags ride `extraEnv`: all five `ZO_SMTP_*` keys (the allowlist has none), `ZO_DATA_TMP_DIR`, and `ZO_COMPACT_FILE_LIST_DUMP_ENABLED`. Explicit `extraEnv` beats envFrom.
 - **`ZO_PROMETHEUS_ENABLED` defaults to `"false"`** in the chart: `/metrics` serves an empty 200 (not an auth failure: a 401 would flip `up` to 0), so the gateway's `openobserve` job shows `up=1` with `scrape_samples_scraped=0` and no `zo_*` series reach O2. It is `"true"` in `config:` (the key is in the allowlist). Metric names keep the `zo_` prefix on v1.1.2. Some families register on first use: `zo_compact_*` after the first compactor cycle (600s; pending-jobs 300s), `zo_query_memory_cache_{used_bytes,files}` after the first search that loads parquet into the memory cache. Absent is not broken for those; check after a cycle.
+- **`ZO_COLS_PER_RECORD_LIMIT` is pinned at 1000**: the chart's `config` default (200) overrides the app's own default (1000), and O2 hard-drops (HTTP 400, no retry) a heterogeneous batch with more distinct keys than the limit — a 4,279-item from-beginning backfill batch (570 columns) was discarded whole, permanently losing the affected pods' startup lines until a forced re-read. Wide batches come from first-discovery backfills and per-line-unique JSON keys; the guard comment sits at the value.
 - **`/tmp` emptyDir is required**: O2 writes temp files there under `readOnlyRootFilesystem: true`; without the `extraVolumes` emptyDir, restart and recreate crash.
 - **Graceful replacement only**: never force-delete or live-patch the pod (flux owns the template). A SIGKILLed replacement kills SQLite mid-write and every restart fails replaying the WAL with `stream cache failed: disk I/O error (6410)`; the volume is healthy (a dd test wrote 250MB/s; upstream openobserve/openobserve#14590). Normal churn (helm upgrade, rollout, requestedAt annotate) is safe.
-- **Image host is the real registry**: `o2cr.ai` is a 302 façade to `public.ecr.aws/zinclabs/openobserve`, and angos v1.12.2 doesn't follow cross-registry redirects (a cache miss returns `not found`; no knob). Values use the mapped `ecr` upstream, and `registry_map` (`cluster/local/registry/locals.tf`) deliberately has no o2cr.ai stanza. The same rule holds for any image host that is a redirect façade.
-- **Chart pin**: SQLite metadata migration chains break across chart minor bumps; test a bump on a fork of the PVC first.
 
 ### Facts
 
-- **Shape**: `fullnameOverride: openobserve`, single node (`ZO_LOCAL_MODE`), image `v1.1.2`, distroless (binary `/openobserve`, no shell).
+- **Shape**: `fullnameOverride: openobserve`, single node (`ZO_LOCAL_MODE`), distroless (binary `/openobserve`, no shell). Image `v1.2.0` by explicit `image.oss.tag` pin — chart 1.1.8 pins appVersion v1.1.2, and the pin drops when a chart ships v1.2.x (the image-tags rule: [manifests README](../../README.md) `## Image tags`); the removal condition sits at the value.
 - **Alert delivery**: `ZO_SMTP_*` env to `smtp.cloud.test:25`; `ZO_SMTP_ENCRYPTION: ""` is plain SMTP. `ZO_SKIP_SSRF_CHECKS` is unset because no destination points in-cluster; set it only if one does.
 - **Email destinations**: `{"name", "type": "email", "emails": [...], "template"}` (template optional), with no per-destination SMTP fields. Recipients must be org members; the root user `admin@cloud.test` (one admin identity across rauthy and O2, set in `cluster/local/secrets/locals.tf`) is implicitly one.
 - **Metadata is disposable**: dashboards, alerts, and destinations live in Git and re-sync after pod churn; data lives in rustfs.
+
+## openobserve chart
+
+### Traps
+
+- **Image host is the real registry**: `o2cr.ai` is a 302 façade to `public.ecr.aws/zinclabs/openobserve`, and angos v1.12.2 doesn't follow cross-registry redirects (a cache miss returns `not found`; no knob). Values use the mapped `ecr` upstream, and `registry_map` (`cluster/local/registry/locals.tf`) deliberately has no o2cr.ai stanza. The same rule holds for any image host that is a redirect façade.
+- **Chart pin**: SQLite metadata migration chains break across chart minor bumps; test a bump on a fork of the PVC first. The 1.0.1 → 1.1.8 render-diff was chart-bump metadata, a new report-server Secret (`ZO_REPORT_SERVER_SECRET`), `ZO_SYNTHETICS_ENABLED "true"`, `ZO_GRPC_MAX_MESSAGE_SIZE "32"`, SSRF/profiling/alert-concurrency keys, and 5 config keys moved CM → Secret; volumes, `volumeClaimTemplates`, probes, and securityContext were byte-identical and the minio subchart stays disabled (rustfs is the store).
 
 ## openobserve storage
 
@@ -45,8 +51,8 @@ The OpenObserve (O2) stack: the store and UI, two OpenTelemetry collectors, kube
 
 - **Retention defaults to 3650 days** (`ZO_COMPACT_DATA_RETENTION_DAYS`), a silent disk-full; it is `"10"` (the sizing audits want ≥10d of trend; the rustfs volume's host disk had 168GB free of 230GB). Retention runs inside the compactor (`src/service/compact/retention.rs`), so `ZO_COMPACT_ENABLED` must stay `"true"` or retention is dead.
 - **Cross-device rename kills compaction**: the compactor renames download temp files from `ZO_DATA_TMP_DIR` (default `<data_dir>/tmp/`, on the `/data` PVC) into `ZO_DATA_CACHE_DIR` (the `cache` emptyDir). Across mounts every merge logs `Invalid cross-device link (os error 18)` / `download file to cache err … skip file` and skips its sources. `ZO_DATA_TMP_DIR` is `/var/lib/openobserve-cache/tmp/`, on the cache volume (v1.1.2 skips `.tmp` files at startup and wipes the tmp dir at every start).
-- **The file-list dump is not a rebuild fast path**: with `ZO_COMPACT_FILE_LIST_DUMP_ENABLED` the compactor dumps per-stream file_list entries to `files/{org}/file_list/<stream>_<type>/` parquets and replaces the raw SQLite rows with one pointer row. On v1.1.2 inserted dump entries serve no data for pre-rebuild windows, even though the union path runs (`[FILE_LIST_DUMP …]` log lines).
-- **A fresh instance does not load the file list** (no storage load at startup in v1.1.2). Rebuild recovery is `recover-file-list --insert` per prefix (dump prefix plus per-stream re-lists), run in-pod with `kubectl exec … -- /openobserve recover-file-list …` (`--account ""` is the default account; no writable path beyond `/tmp` needed).
+- **The file-list dump is not a rebuild fast path**: with `ZO_COMPACT_FILE_LIST_DUMP_ENABLED` the compactor dumps per-stream file_list entries to `files/{org}/file_list/<stream>_<type>/` parquets and replaces the raw SQLite rows with one pointer row. Only MERGED dump parquets serve (the Filelist merge stamps the KV min/max the union predicate needs); raw hourly dumps recover as dead 0/0 pointer rows, and the ~8h merge lag makes the newest dumped hours unservable — the recovery procedure and timings: [velero-backups runbook](../../../runbooks/local/velero-backups.md) "OpenObserve data recovery".
+- **A fresh instance does not load the file list** (v1.1.2 and v1.2.0 alike). Rebuild recovery is `recover-file-list --insert` per prefix (dump prefix plus per-stream re-lists), run in-pod with `kubectl exec … -- /openobserve recover-file-list …` (`--account ""` is the default account; no writable path beyond `/tmp` needed).
 
 ### Facts
 
@@ -100,7 +106,6 @@ The OpenObserve (O2) stack: the store and UI, two OpenTelemetry collectors, kube
 
 - **kubeletstats utilization needs `nodes/proxy`** beyond the preset's `nodes/stats`: with `extra_metadata_labels` the summary scrape hits the kubelet `/pods` endpoint and 403s without it (`resource=nodes, subresource(s)=[pods proxy]`). The values grant `nodes/stats`, `nodes/proxy`, `nodes/metrics`.
 - **Utilization metrics are opt-in**: stock presets ship `system.cpu.utilization` / `system.memory.utilization` (hostmetrics `metrics:` blocks) and `k8s.pod.*_utilization` (kubeletstats `metrics:` block) off; the o2 community dashboards and alerts read them. `metric_groups` (node/pod/container/volume) is required for the summary path they derive from. kubeletstats never emits `k8s_pod_cpu_utilization`.
-- **Filelog never reads pre-existing content** (`start_at: end`, the chart default): the receiver starts at each file's tail, so a pod that starts before its node's collector agent (rebuilds, agent restarts) loses its startup burst — the last rebuild lost ~95% of the kyverno admission/background controllers' 2h window. An empty O2 log window never proves a pod logged nothing; check `kubectl logs` for pre-agent-start lines.
 - **`transform/node_metrics` never clobbers**: `k8s_node_name` (from `MY_NODE_NAME`, fieldRef `spec.nodeName`) is stamped on `system.*` only, because the `k8s_cluster` receiver's `k8s_node_condition_*` series already carry node labels. A second, nil-guarded statement fills `k8s.pod.*` series only where `k8s_node_name == nil`: static pods' kubelet summary UID differs from the API mirror-pod UID, so k8sattributes never enriches kube-apiserver, kube-controller-manager, or kube-scheduler. The fill is correct by construction (each pod scrapes only its own kubelet) and scoped to `^k8s\.pod\.`: node-level kubeletstats series carry the node natively, and static pods have no container series. The remaining static-pod enrichment gap (cluster UID, service identity) is accepted.
 
 ### Facts
@@ -125,6 +130,15 @@ The OpenObserve (O2) stack: the store and UI, two OpenTelemetry collectors, kube
 
 - **Audit source**: the apiserver writes `/var/log/audit/kube/*.log` on ctrl only, outside the `/var/log/pods` layout. The `audit-logs` hostPath mount is read-only with `DirectoryOrCreate`, which leaves worker mounts idle. `start_at: end`: forward-only, no backfill. The node audit policy logs secret mutations at RequestResponse (full secret `data`); the node-local file stays complete, and the shipped copy is Metadata-equivalent (decision: [security README](../security/README.md)).
 - **Pipeline**: `filelog/audit` → `logs/audit` (`memory_limiter`, `batch`) → `otlphttp/openobserve_audit` (`stream-name: k8s_audit`), a dedicated stream (clean filter surface, no bleed from O2's self-logged query plans) with no k8sattributes (events are node-local, not pod logs).
+
+## openobserve-collector-agent filelog
+
+### Traps
+
+- **Filelog reads from the beginning with persisted offsets**: an explicit `filelog` receiver (`start_at: beginning`, `storage: file_storage` on a hostPath state dir, `/var/lib/openobserve-collector/filestorage`) replaces the chart-default `start_at: end`, so pods starting before their node's agent keep their startup lines (drill-verified), and agent restarts resume from the bbolt offsets with zero re-ingestion (drill-verified by DISTINCT-row checks). First-ever discovery of a file reads it whole — a one-time backfill burst bounded by kubelet rotation (10Mi × 5 files per container). An empty O2 window still doesn't prove a pod logged nothing: downstream drops exist (the column-limit trap in `## openobserve`); check `kubectl logs` before blaming the receiver.
+- **The `container` parser operator is load-bearing for association**: it parses the `/var/log/pods/<ns>_<pod>_<uid>/<container>/<run>.log` path into `k8s.pod.ip` / `k8s.pod.uid` resource attributes that the k8sattributes preset's `pod_association` matches on — dropping or altering it breaks pod enrichment silently, and the `include` glob must stay on the pods layout.
+- **The `exclude` line is release-name-derived** (namespace + `fullnameOverride` + chart name → `/var/log/pods/observability_openobserve-collector-agent*_*/opentelemetry-collector/*.log`): a future `fullnameOverride` change silently breaks it. Accepted.
+- **The state dir is node fs**: hostPath, `DirectoryOrCreate` (root-owned 0755, writable by the uid-0 agent). Node-fs writes go through `docker cp`, which preserves source ownership — the ownership landmine and the stdin-tar repair: [nodes README](../../../cluster/local/nodes/README.md) `## nodes`.
 
 ## openobserve-collector-gateway
 
