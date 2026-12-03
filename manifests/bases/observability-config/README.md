@@ -47,7 +47,7 @@ Local config for the [observability](../observability/README.md) group: two name
 
 - **Scope**: the only GitOps path for O2 destinations, streams, dashboards, and alerts (OSS O2 has no CRDs, CLI, or Terraform). Calls the O2 REST API.
 - **Image**: `platform/openobserve-sync:default` (alpine + curl + jq), built by `cluster/local/images/`. `scripts/sync.sh` (POSIX sh, small named functions) rides a configMapGenerator CM, so script edits reconcile through flux with no terraform round-trip.
-- **Flow**: destinations → stream seeding → dashboards → alerts.
+- **Flow**: destinations → stream seeding → dashboards → alerts; per reconciled kind, Git-absent live objects are deleted first, then each Git object is PUT (differs), created (absent), or skipped (identical) — never wiped, so a no-op run changes nothing and alert state (`level_since`, silence) survives. Streams stay existence-gated, seed-only.
 - **Auth**: env from `secret/openobserve-credentials` (`ZO_ROOT_USER_EMAIL` / `ZO_ROOT_USER_PASSWORD`). No ServiceAccount; `automountServiceAccountToken: false`.
 - **API shapes**: the v2 alerts path is `/api/v2/{org}/alerts` (v2 before the org segment; `/api/{org}/v2/alerts` 404s). List endpoints wrap: alerts `{"list":[…]}`, dashboards `{"dashboards":[…]}`.
 - **Destination**: one `email` destination (`destinations/email.json`), recipient `admin@cloud.test`, the root user and so an implicit org member.
@@ -57,7 +57,7 @@ Local config for the [observability](../observability/README.md) group: two name
 ### Traps
 
 - **`POST /api/{org}/<stream>/_json` is logs-only**: seeding a metrics stream name through it creates a phantom logs stream, and the v2 alerts API (bound to the alert's `stream_type`) still answers `Stream not found` (404). Metrics streams seed via `POST /api/{org}/ingest/metrics/_json` with `[{"__name__":"<stream>","__type__":"gauge","value":0,"_timestamp":...}]`; `__type__` locks on the first record.
-- **The sync stops at the first alert whose stream is missing**: alerts are created in glob order with a bounded stream retry, then a `404 Stream … not found` exits 1 (BackoffLimitExceeded). Every later-alphabet alert stays absent and the `observability-config` health check goes red.
+- **The sync stops at the first alert whose stream is missing**: a Git-only alert's creation retries the stream boundedly, then a `404 Stream … not found` exits 1 (BackoffLimitExceeded). Every later alert stays uncreated and the `observability-config` health check goes red.
 - **Lazily materialized streams abort a rebuild's re-seed**: `kube_pod_container_status_waiting_reason`, `kube_pod_container_status_terminated_reason`, `kube_job_failed`, `velero_repo_maintenance_failure_total`, and `trivy_image_vulnerabilities` only appear on their first event. `streams/lazily-materialized-streams.json` seeds them as 0-gauges (0 never matches a reason-filtered alert). After an O2 PVC rebuild, the first sync run surfaces any new missing stream the same way; add it to that file instead of hand-seeding O2.
 - **Never seed a timestamp gauge with 0** (it reads as "last success at epoch 0"): `velero_backup_last_successful_timestamp` carries `"seed": "now"`. Seed rows carry no labels, so they can't match a selector like `{schedule="pvcs"}`.
 - **The `up` stream is never seeded**: no fake `up=1` rows.
@@ -71,8 +71,8 @@ Local config for the [observability](../observability/README.md) group: two name
 
 ### Traps
 
-- **Dashboards are create-only by title**: POST always creates, so the script re-fetches the list per file and skips existing titles. UI edits win; a Git edit to an existing dashboard never lands. To make Git win, `DELETE /api/{org}/dashboards/{dashboard_id}` (id from the GET list by exact title, root auth) before the reconcile, so the CM-hash-retriggered Job re-creates it. Dashboards are Git-owned and disposable, so the delete is safe.
-- **List entries are dual-field**: entry-level `dashboard_id` (snake) plus a version-nested body (`v5` with camel `dashboardId`). The id lookup walks both (`(.dashboardId // .dashboard_id // empty)`); a missed lookup makes the POST duplicate dashboards. GET-by-id nests the dashboard under `.v5` (top-level `.title` / `.dashboardId` are null).
+- **Dashboards are reconciled by title**: each Git dashboard is diffed against its live GET-by-id body (Git-owned, O2-storable fields only) and PUT on drift — UI edits lose on the next run, and a live dashboard absent from Git is deleted. The PUT needs `?folder=&hash=` query params (the hash comes from the same GET-by-id and rotates per update; a path-only PUT 500s).
+- **List entries are dual-field**: entry-level `dashboard_id` (snake) plus a version-nested body (camel `dashboardId`). The id lookup walks both (`(.dashboardId // .dashboard_id // empty)`, re-fetched per file — concurrent sync runs race a stale snapshot); a missed lookup sends the create path to a duplicate. GET-by-id nests the dashboard under `.v` + the entry's `version` — never a hardcoded slot (top-level `.title` / `.dashboardId` are null).
 - **Every panel query's `fields.stream` must be a non-null string**: `"stream": null` fails the whole POST with 422 `invalid type: null, expected a string`. Pure-PromQL queries still name their primary metric there.
 - **Each generated CM has its own ~256KB last-applied cap**, so dashboards split by domain into separate configMapGenerator entries. `kubernetes-clusters-overview.json` rides its own `openobserve-sync-dashboards-overview` CM at the nested `/dashboards/overview` mount (`sync.sh` uses a recursive `find /dashboards`). Minified (237,258 B) it escapes to ≈260.6KB against the 262,144-byte cap; `dryrun_check` is the authoritative verdict. Keep splitting as dashboards grow.
 
@@ -88,7 +88,7 @@ Local config for the [observability](../observability/README.md) group: two name
 
 ### Traps
 
-- **Alerts are create-only by name**: `sync_alerts` skips an existing name. To land an edit, `DELETE /api/v2/default/alerts/{alert_id}` (id from the `{"list":[…]}` GET by exact name) before the edited JSON reaches the bucket; the re-triggered Job re-creates it and O2 evaluates immediately.
+- **Alerts are reconciled by name**: the list is summary-only (diff via GET-by-id); each Git detector diffs on Git-owned, O2-storable fields (O2 drops Git provenance keys `title`/`severity`/`docs_url`/`source`) and PUT on drift — a Git edit lands on the next run, alert state preserved; a live alert absent from Git is deleted.
 - **O2 v1.1.2 alert semantics**: a zero-row `<`/`<=` gate records a firing but sends no mail (absence must return a series, `absent_over_time`); every single-threshold alert lands `[critical]` ("Warning:" prefixes are text only); `row_template` isn't rendered — shape series with `max by (…)` to name the object (`job_failed` uses `namespace, job_name`); evaluation is immediate at creation, aligned to `frequency`, paused during `silence`; `period` is a look-back window, not a `for:`.
 - **Gauges that appear only after a first success need an absence arm**: `velero_backup_last_successful_timestamp` emits only after a fully successful backup (PartiallyFailed never writes it). `velero_backup_stale` uses `… or absent_over_time(…{schedule="pvcs"}[26h])`, with `max_over_time` on the staleness arm.
 - **PartiallyFailed lands in the partial-failure counter**, not the failure counter; a rule on the failure counter alone misses failed volume data.

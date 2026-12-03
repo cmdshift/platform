@@ -2,6 +2,10 @@
 
 Narrative log of the platform's evolution, newest first. Dated learnings, incident stories, and decision history live here; durable procedures live in `runbooks/local/`, timeless per-group decisions in `manifests/bases/*/README.md`, and landmines in `.agents/skills/`. Issue/PR references use the `cmdshift/platform#N` form.
 
+## 2026-12-03 (openobserve sync is a level-triggered reconciler — Git wins over click-ops on every run — cmdshift/platform#292)
+
+- **`sync.sh` diffs destinations, dashboards, and alerts against live O2 (Git-owned, O2-storable fields only) and PUTs/creates/deletes per object — never wiped — so a no-op run changes nothing, alert state (`level_since`, silence) survives edits, and the manual delete-before-resync ritual is gone**: the create-only sync let UI edits win over Git and forced a manual O2 REST delete before every resynced edit; live-probed on O2 v1.2.0: all three kinds are PUT-first, dashboard PUTs need the documented `folder`+`hash` query params (hash from the per-object GET-by-id, rotates per update), and the alert list endpoint is summary-only, so diffable bodies come from GET-by-id (cmdshift/platform#292).
+
 ## 2026-12-03 (O2 alert descriptions are ref-free — refs live only in CHANGELOG, commits, PRs, and issues — cmdshift/platform#290)
 
 - **All 16 `cmdshift/platform#N` refs are stripped from the 13 openobserve-sync alert JSON descriptions and the 3 from `scripts/sync.sh` comments, with `agent_lint`'s WARN refs check extended to the openobserve-sync JSON payloads and scripts so they can't return**: alert descriptions land verbatim in mailpit emails and the refs rule puts `cmdshift/platform#N` only in CHANGELOG, commits, PRs, and issues; landed via the README-documented delete-and-recreate path (13 O2 deletes → CM-hash-retriggered Job re-creates → all 22 detectors verified live, zero `platform#` in any description, watchdog still firing) (cmdshift/platform#290).
