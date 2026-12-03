@@ -2,7 +2,7 @@
   "name": "flux_helmrelease_failure",
   "title": "Flux HelmRelease Failure",
   "severity": "warning",
-  "description": "Warning: HelmRelease reconcile errors on helm-controller (increase >0 over 15m) — run flux get helmreleases -A | grep <name>, then check controller logs (helm_wait / the helmrelease-stuck skill). Adapted from upstream gotk_resource_info: flux v2.7-era controllers no longer export it (cmdshift/platform#206).",
+  "description": "Warning: HelmRelease reconcile errors on helm-controller (increase >0 over 15m) — run flux get helmreleases -A | grep <name>, then check controller logs (helm_wait / the helmrelease-stuck skill). Adapted from upstream gotk_resource_info: flux v2.7-era controllers no longer export it.",
   "tags": [
     "awesome-prometheus-alerts",
     "embedded-exporter",

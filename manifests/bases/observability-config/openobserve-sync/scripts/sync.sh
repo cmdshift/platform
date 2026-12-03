@@ -1,6 +1,6 @@
 #!/bin/sh -eu
 # Sync destinations, streams, dashboards, and alerts into OpenObserve via its
-# REST API (OSS has no CRDs/CLI for these — cmdshift/platform#171).
+# REST API (OSS has no CRDs/CLI for these).
 # Create-only dashboards: POST always creates, so existence-check by title
 # first; Git edits after first creation do not propagate (UI edits win).
 
@@ -16,7 +16,7 @@ log "target=$O2_URL org=$ORG user=${O2_USER:-unset}"
 # everything (status + body) to stderr; sets $REQ_STATUS
 # PATH is appended under /api/$ORG/ — EXCEPT when it starts with "//", which
 # nests at /api/ directly (the v2 alerts API lives at /api/v2/{org}/alerts:
-# v2 before org, so org-first spelling 404s, cmdshift/platform#171)
+# v2 before org, so org-first spelling 404s)
 REQ_STATUS=0
 req() {
   method=$1; path=$2; body=${3:-}
@@ -159,7 +159,7 @@ sync_dashboards() {
 
 # alerts: stream must exist (StreamNotFound) → bounded retry.
 # v2 API: /api/v2/{org}/alerts — v2 nests BEFORE the org segment in the router,
-# so these calls use the "//"-prefixed path (cmdshift/platform#171).
+# so these calls use the "//"-prefixed path.
 sync_alerts() {
   for f in /alerts/*.json; do
     [ -f "$f" ] || return 0

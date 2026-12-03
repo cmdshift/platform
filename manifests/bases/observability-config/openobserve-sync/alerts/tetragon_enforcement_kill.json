@@ -44,7 +44,7 @@
   "context_attributes": {},
   "row_template": "Policy: {policy} | events: {value}",
   "row_template_type": "String",
-  "description": "Critical: Tetragon enforcement fired \u2014 check `tetra getevents -o json` and per-node `tetra tracingpolicy list` NENFORCE (policy_events_total materializes on first enforcement; the 10m window absorbs rebuild one-shot spikes, cmdshift/platform#60)",
+  "description": "Critical: Tetragon enforcement fired \u2014 check `tetra getevents -o json` and per-node `tetra tracingpolicy list` NENFORCE (policy_events_total materializes on first enforcement; the 10m window absorbs rebuild one-shot spikes)",
   "enabled": true,
   "tz_offset": 0,
   "creates_incident": false

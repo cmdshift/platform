@@ -44,7 +44,7 @@
   "context_attributes": {},
   "row_template": "BSL: {backup_location_name} | available: {value}",
   "row_template_type": "String",
-  "description": "Velero BackupStorageLocation default is Unavailable: every backup (scheduled or ad-hoc) lands FailedValidation, backup-sync and restores stop. Read kubectl -n backups get backupstoragelocations.velero.io default -o jsonpath='{.status.message}'; 'invalid top-level directories' = a foreign writer under the BSL prefix velero/ (runbook velero-backups.md, BSL validation landmine; cmdshift/platform#231)",
+  "description": "Velero BackupStorageLocation default is Unavailable: every backup (scheduled or ad-hoc) lands FailedValidation, backup-sync and restores stop. Read kubectl -n backups get backupstoragelocations.velero.io default -o jsonpath='{.status.message}'; 'invalid top-level directories' = a foreign writer under the BSL prefix velero/ (runbook velero-backups.md, BSL validation landmine)",
   "enabled": true,
   "tz_offset": 0,
   "creates_incident": false

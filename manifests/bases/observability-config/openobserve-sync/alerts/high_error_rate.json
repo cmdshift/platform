@@ -32,7 +32,7 @@
   "context_attributes": {},
   "row_template": "Namespace: {k8s_namespace_name} | Pod: {k8s_pod_name} | errors: {cnt}",
   "row_template_type": "String",
-  "description": "Warning: High error log volume in {k8s_namespace_name}/{k8s_pod_name} (>15 lines matching 'error' over 5m; the loki-ruler rule was >3/s sustained 2m — retuned to counts for O2 SQL). Stream renamed default → k8s_logs: the logs pipeline writes to k8s_logs, no default stream exists (cmdshift/platform#206).",
+  "description": "Warning: High error log volume in {k8s_namespace_name}/{k8s_pod_name} (>15 lines matching 'error' over 5m; the loki-ruler rule was >3/s sustained 2m — retuned to counts for O2 SQL). Stream renamed default → k8s_logs: the logs pipeline writes to k8s_logs, no default stream exists.",
   "enabled": true,
   "tz_offset": 0,
   "creates_incident": false

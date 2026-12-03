@@ -49,5 +49,5 @@ Helper scripts for this repo's repeated plumbing. `direnv` puts this directory o
 | `kopia_verify` | read-only kopia CLI (throwaway container) against one velero kopia repo |
 | `cilium_test` | `cilium connectivity test` with temp admission scaffolding |
 | `bench` | episodic kube-bench CIS scan (one-shot Job pair + temp scaffolding) |
-| `agent_lint` | lint the agent docs: budgets, refs/history (WARN), frontmatter, config, links, dates, tools, removed components |
+| `agent_lint` | lint the agent docs: budgets, refs/history (WARN; refs also cover openobserve-sync payloads + scripts — prefixed/URL ref forms only, bare #N is a hex color there), frontmatter, config, links, dates, tools, removed components |
 | `temp_prune` | list `.agents/temp` scratch by size/age; flag stale + closed-issue entries; delete only with `--delete` |

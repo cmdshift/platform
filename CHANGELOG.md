@@ -2,6 +2,10 @@
 
 Narrative log of the platform's evolution, newest first. Dated learnings, incident stories, and decision history live here; durable procedures live in `runbooks/local/`, timeless per-group decisions in `manifests/bases/*/README.md`, and landmines in `.agents/skills/`. Issue/PR references use the `cmdshift/platform#N` form.
 
+## 2026-12-03 (O2 alert descriptions are ref-free — refs live only in CHANGELOG, commits, PRs, and issues — cmdshift/platform#290)
+
+- **All 16 `cmdshift/platform#N` refs are stripped from the 13 openobserve-sync alert JSON descriptions and the 3 from `scripts/sync.sh` comments, with `agent_lint`'s WARN refs check extended to the openobserve-sync JSON payloads and scripts so they can't return**: alert descriptions land verbatim in mailpit emails and the refs rule puts `cmdshift/platform#N` only in CHANGELOG, commits, PRs, and issues; landed via the README-documented delete-and-recreate path (13 O2 deletes → CM-hash-retriggered Job re-creates → all 22 detectors verified live, zero `platform#` in any description, watchdog still firing) (cmdshift/platform#290).
+
 ## 2026-11-30 (web_frontend inspect-delay 15s — split request heads misrouted to the reject backend — cmdshift/platform#270)
 
 - **`tcp-request inspect-delay` on the load LB's `web_frontend` is 15s (was 5s)**: a request head stalling past the inspection window passed through unrouted to `http_reject_backend`, whose bare-text `Forbidden` 403 killed long S3 listings mid-walk — the defect-B 403 storm, first misattributed to rustfs IAM for a day (IAM denials are XML `AccessDenied`), and LB log lines can't separate rejects from benign flux-poll 403s (the `hrsp_4xx` reject-counter delta is the discriminator). 15s covers observed stall retransmit sequences; residual >15s stalls still misroute (3 in the re-test window, concurrent clients only). Re-test: 6/6 listing phases clean, zero 403s, full `recover-file-list --insert` rc=0 (2,320s). Load README `## routing` + rustfs-ops fingerprint updated (cmdshift/platform#270).

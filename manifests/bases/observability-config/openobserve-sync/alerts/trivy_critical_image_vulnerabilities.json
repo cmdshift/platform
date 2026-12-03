@@ -44,7 +44,7 @@
   "context_attributes": {},
   "row_template": "Namespace: {namespace} | critical vulns: {value}",
   "row_template_type": "String",
-  "description": "Warning: trivy reports CRITICAL image vulnerabilities — kubectl get vulnerabilityreports -A | grep {namespace} (max_over_time(30m) holds through rescan-gap flaps; Critical-only by design, cmdshift/platform#36; restored as the cmdshift/platform#242 regression guard after the security→scanning split)",
+  "description": "Warning: trivy reports CRITICAL image vulnerabilities — kubectl get vulnerabilityreports -A | grep {namespace} (max_over_time(30m) holds through rescan-gap flaps; Critical-only by design; restored as the regression guard after the security→scanning split)",
   "enabled": true,
   "tz_offset": 0,
   "creates_incident": false
