@@ -44,7 +44,7 @@
   "context_attributes": {},
   "row_template": "Schedule: {schedule} | failed, partially failed or failed validation in 24h: {value}",
   "row_template_type": "String",
-  "description": "A velero backup Failed, PartiallyFailed or FailedValidation in the last 24h. PartiallyFailed counts only in velero_backup_partial_failure_total (cmdshift/platform#111); FailedValidation = BSL Unavailable or a missing/invalid volume-policy ConfigMap, read .status.validationErrors (cmdshift/platform#231). Check: kubectl -n backups get backups.velero.io. Runbook: velero-backups.md",
+  "description": "A velero backup Failed, PartiallyFailed or FailedValidation in the last 24h. PartiallyFailed counts only in velero_backup_partial_failure_total; FailedValidation = BSL Unavailable or a missing/invalid volume-policy ConfigMap, read .status.validationErrors. Check: kubectl -n backups get backups.velero.io. Runbook: velero-backups.md",
   "enabled": true,
   "tz_offset": 0,
   "creates_incident": false

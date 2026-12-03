@@ -6,7 +6,8 @@
 #   agent_lint -v                   # also print the line under refs/history WARNs
 #   agent_lint --root DIR           # lint a fixture tree laid out like the repo
 # Run it before committing any change to skills, AGENTS.md, .opencode/agents/,
-# opencode.jsonc, runbooks, the READMEs, or tools/bin.
+# opencode.jsonc, runbooks, the READMEs, tools/bin, or the openobserve-sync
+# payloads.
 # PATH args are repo-relative (relative to --root when given); a directory
 # selects every in-scope file under it. With PATH args every check runs only
 # on the named files, so one change can be gated while the rest of the tree
@@ -17,6 +18,9 @@
 #   manifests/clusters/local/README.md, manifests/bases/*/README.md,
 #   cluster/local/**/README.md (dot-dirs skipped), manifests/clusters/cloud/notes.md.
 #   Never checked: CHANGELOG.md, README.md, cluster/local/ARCHITECTURE.md.
+#   Refs-only scope: manifests/bases/observability-config/openobserve-sync
+#   (**/*.json and scripts/*.sh there) — alert text lands in mailpit emails;
+#   prefixed/URL ref forms only (bare #N is a hex color there).
 # Checks (FAIL unless marked WARN):
 #   paths        WARN for a PATH arg that matches no in-scope file
 #   frontmatter  every SKILL.md frontmatter parses, name == <dir>, description set
@@ -34,8 +38,10 @@
 #                section; headings inside code fences don't split); skill
 #                description <= 40 words
 #   refs         WARN for any cmdshift/platform#N, bare #N (post-#N too), or
-#                github.com/cmdshift/platform issue/PR URL — doc scope;
-#                upstream owner/repo#N refs pass
+#                github.com/cmdshift/platform issue/PR URL — doc scope; the
+#                refs-only payload scope covers just the prefixed/URL forms
+#                (bare #N is a hex color in minified JSON); upstream
+#                owner/repo#N refs pass
 #   history      WARN for history phrasing (HISTORY_RE, case-insensitive;
 #                passive "is used to" and "if ... were" don't count) — doc scope
 #   dates        no YYYY-MM or YYYY-MM-DD dates — doc scope; a non-digit must
@@ -61,8 +67,9 @@ ARGS=() TARGETS=()
 DENY='(^|[^A-Za-z0-9])(mimir|loki|alloy|seaweed(fs)?|kubescape|thanos|emqx|rabbitmq|nats|kubeblocks|goldilocks|beyla|k8s-monitoring|kube-prometheus|tempo|grafana|alertmanager|lgtm)([^A-Za-z0-9]|$)'
 SUBSTITUTE='replaces|replaced by|instead of'
 BARE_REF='(^|[^A-Za-z0-9_./])#[0-9]+([^0-9A-Za-z_]|$)'
-REF="cmdshift/platform#[0-9]+|github\\.com/cmdshift/platform/(issues|pull)/[0-9]+|$BARE_REF"
-REF_TOKEN='cmdshift/platform#[0-9]+|github\.com/cmdshift/platform/(issues|pull)/[0-9]+|#[0-9]+'
+PREFIX_REF='cmdshift/platform#[0-9]+|github\.com/cmdshift/platform/(issues|pull)/[0-9]+'
+REF="$PREFIX_REF|$BARE_REF"
+REF_TOKEN="$PREFIX_REF|#[0-9]+"
 HISTORY_RE='(^|[^a-z])(previously|originally|formerly|historically|no longer|anymore|used to|went with|gone since|at the time|in the past|back when|until recently|nowadays|these days|(was|were) (changed|removed|replaced|renamed|dropped|switched|reverted|added|introduced|moved|bumped))([^a-z]|$)'
 HISTORY_OK='(^|[^a-z])(is|are|be|been|being|get|gets|got) used to|(^|[^a-z])if [^,.;]* were '
 DATE='20[0-9][0-9]-[0-1][0-9]([^0-9]|$)'
@@ -126,13 +133,18 @@ tool_files() {
   done
 }
 
+openobserve_sync_files() { # openobserve-sync payloads + scripts — refs scope only
+  [ -d "$ROOT/manifests/bases/observability-config/openobserve-sync" ] || return 0
+  find "$ROOT/manifests/bases/observability-config/openobserve-sync" \( -name '*.json' -o -path '*/scripts/*.sh' \) -type f -print | LC_ALL=C sort
+}
+
 check_paths() {
   local t f hit
   for t in "${TARGETS[@]}"; do
     hit=0
     while IFS= read -r f; do
       case "$(rel "$f")" in "$t"|"$t"/*) hit=1; break ;; esac
-    done < <(doc_files; tool_files; existing "$ROOT/opencode.jsonc")
+    done < <(doc_files; openobserve_sync_files; tool_files; existing "$ROOT/opencode.jsonc")
     if [ "$hit" -eq 0 ]; then warn "$t: outside every agent_lint scope — nothing checked"; fi
   done
 }
@@ -253,14 +265,19 @@ check_budgets() {
   budget_sections < <(readme_docs | only_targets)
 }
 
-check_refs() {
-  local f m
+scan_refs() { # match-re token-re; stdin files -> WARN per matching line
+  local re=$1 tok=$2 f m
   while IFS= read -r f; do
     while IFS= read -r m; do
-      warn "$(rel "$f"):${m%%:*}: issue ref $(grep -oE "$REF" <<<"${m#*:}" | head -n 1 | grep -oE "$REF_TOKEN" | head -n 1) — docs carry facts; refs live in CHANGELOG.md, commits, PRs"
+      warn "$(rel "$f"):${m%%:*}: issue ref $(grep -oE "$re" <<<"${m#*:}" | head -n 1 | grep -oE "$tok" | head -n 1) — docs carry facts; refs live in CHANGELOG.md, commits, PRs"
       if [ "$VERBOSE" -eq 1 ]; then printf '  %s\n' "$(rel "$f"):$m"; fi
-    done < <(grep -nE "$REF" "$f")
-  done < <(doc_files | only_targets)
+    done < <(grep -nE "$re" "$f")
+  done
+}
+
+check_refs() {
+  scan_refs "$REF" "$REF_TOKEN" < <(doc_files | only_targets)
+  scan_refs "$PREFIX_REF" "$PREFIX_REF" < <(openobserve_sync_files | only_targets)
 }
 
 history_hits() { # file -> "LINE<TAB>PHRASE" for the first history phrase on each line

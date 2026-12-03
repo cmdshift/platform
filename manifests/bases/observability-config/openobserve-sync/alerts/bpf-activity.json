@@ -30,7 +30,7 @@
   "context_attributes": {},
   "row_template": "Namespace: {ns} | binary: {binary} | events: {cnt}",
   "row_template_type": "String",
-  "description": "Critical: bpf-activity (tetragon monitor) saw BPF activity in unexpected namespace(s) — expected in-cluster actors are cilium (kube-system, exporter-dropped) and tetragon (security) only; investigate the named pod with tetra getevents -o json (cmdshift/platform#276)",
+  "description": "Critical: bpf-activity (tetragon monitor) saw BPF activity in unexpected namespace(s) — expected in-cluster actors are cilium (kube-system, exporter-dropped) and tetragon (security) only; investigate the named pod with tetra getevents -o json",
   "enabled": true,
   "tz_offset": 0,
   "creates_incident": false

@@ -59,4 +59,4 @@ Controllers generating non-compliant pods with no knob get a PolicyException in 
 ## 8. Verify
 
 - `yaml_lint`, `flux_wait`, `helm_wait -c <ns> <name>`, `policy_report` 0 failures (skips = exceptions; `--clean` for stale reports).
-- **Metrics**: scrape job in the gateway `prometheus` receiver (template `valkey-operator`, no ServiceMonitor CRD), `prometheus_query`-confirmed. **Alerts**: detector JSON in `observability-config/openobserve-sync/alerts/` (create-only by name). Shapes: runbook §8.
+- **Metrics**: scrape job in the gateway `prometheus` receiver (template `valkey-operator`, no ServiceMonitor CRD), `prometheus_query`-confirmed. **Alerts**: detector JSON in `observability-config/openobserve-sync/alerts/` (reconciled by name). Shapes: runbook §8.

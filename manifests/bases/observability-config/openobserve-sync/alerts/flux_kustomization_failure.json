@@ -2,7 +2,7 @@
   "name": "flux_kustomization_failure",
   "title": "Flux Kustomization Failure",
   "severity": "warning",
-  "description": "Warning: Kustomization reconcile errors on kustomize-controller (increase >0 over 15m) — run flux get kustomizations -A | grep <name>, then check controller logs (reconcile-stuck / pipeline-wedged skills). Adapted from upstream gotk_resource_info: flux v2.7-era controllers no longer export it (cmdshift/platform#206).",
+  "description": "Warning: Kustomization reconcile errors on kustomize-controller (increase >0 over 15m) — run flux get kustomizations -A | grep <name>, then check controller logs (reconcile-stuck / pipeline-wedged skills). Adapted from upstream gotk_resource_info: flux v2.7-era controllers no longer export it.",
   "tags": [
     "awesome-prometheus-alerts",
     "embedded-exporter",

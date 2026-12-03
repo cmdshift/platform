@@ -44,7 +44,7 @@
   "context_attributes": {},
   "row_template": "Drop ratio: {value}",
   "row_template_type": "String",
-  "description": "Critical: cilium datapath fast burn: drop ratio (14.4x budget) over 5m and 1h (SLO multiwindow multi-burn, cmdshift/platform#85; recording rules are gone \u2014 full expressions inlined)",
+  "description": "Critical: cilium datapath fast burn: drop ratio (14.4x budget) over 5m and 1h (SLO multiwindow multi-burn; recording rules are gone \u2014 full expressions inlined)",
   "enabled": true,
   "tz_offset": 0,
   "creates_incident": false

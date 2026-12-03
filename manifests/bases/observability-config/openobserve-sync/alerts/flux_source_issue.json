@@ -2,7 +2,7 @@
   "name": "flux_source_issue",
   "title": "Flux Source Issue",
   "severity": "warning",
-  "description": "Warning: Flux source reconcile errors (increase >0 over 15m) — artifact fetch or verification failing; run flux get sources all -A | grep <name>, then check source-controller logs. Adapted from upstream gotk_resource_info: flux v2.7-era controllers no longer export it (cmdshift/platform#206).",
+  "description": "Warning: Flux source reconcile errors (increase >0 over 15m) — artifact fetch or verification failing; run flux get sources all -A | grep <name>, then check source-controller logs. Adapted from upstream gotk_resource_info: flux v2.7-era controllers no longer export it.",
   "tags": [
     "awesome-prometheus-alerts",
     "embedded-exporter",

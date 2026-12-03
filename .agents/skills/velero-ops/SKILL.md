@@ -55,7 +55,7 @@ A foreign dir under `velero/` makes the BSL `Unavailable`; every backup then lan
 
 ## Alerts
 
-Five velero detectors plus `job_failed` live in `observability-config/openobserve-sync/alerts/`; the openobserve-sync Job creates them in O2 create-only by name, so an edit needs an O2-API delete before the resync. `velero_backup_stale` has an `absent_over_time` arm. Shapes, O2 evaluation semantics (`period` = look-back, silence stops evaluation, zero-row `<` gates never mail), and fire/clear latencies: the runbook Alerts table. State: `prometheus_query -a [name]`; mails: `mailpit -q <detector>` (searches all messages).
+Five velero detectors plus `job_failed` live in `observability-config/openobserve-sync/alerts/`; the openobserve-sync Job reconciles them into O2 (an edit lands on the next sync run). `velero_backup_stale` has an `absent_over_time` arm. Shapes, O2 evaluation semantics (`period` = look-back, silence stops evaluation, zero-row `<` gates never mail), and fire/clear latencies: the runbook Alerts table. State: `prometheus_query -a [name]`; mails: `mailpit -q <detector>` (searches all messages).
 
 ## CLI quirks
 

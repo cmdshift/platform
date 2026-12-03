@@ -41,8 +41,8 @@
 # level ok/critical, level_since, last_outcome, and whether a detector has
 # evaluated yet). Timestamps are O2 micros rendered UTC; last_satisfied_at
 # is null ("-") on detectors that never matched. Read-only by design: an
-# edit to an openobserve-sync alert (create-only by name) still needs a
-# manual O2-API delete (velero-ops skill), deliberately not wrapped here.
+# openobserve-sync alert edit lands via the Job's reconcile (Git wins on
+# the next run), deliberately not wrapped here.
 # Exit 0 = query ran (raw: O2's JSON verbatim — check it for emptiness and
 # .status; -v/-c: empty output = no series), 1 = forward failed to
 # establish, the server stayed not-ready for 2m, auth failed after a token

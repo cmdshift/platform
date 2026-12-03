@@ -44,7 +44,7 @@
   "context_attributes": {},
   "row_template": "Drop ratio: {value}",
   "row_template_type": "String",
-  "description": "Warning: cilium datapath slow burn: drop ratio (6x budget) over 30m and 6h (SLO multiwindow multi-burn, cmdshift/platform#85)",
+  "description": "Warning: cilium datapath slow burn: drop ratio (6x budget) over 30m and 6h (SLO multiwindow multi-burn)",
   "enabled": true,
   "tz_offset": 0,
   "creates_incident": false
